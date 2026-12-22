@@ -260,10 +260,10 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-[#0B0E14] text-slate-100">
       <TopBar activeTab={activeTab} onSelectTab={setActiveTab} />
 
-      <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+      <main className="mx-auto w-full max-w-7xl min-w-0 px-4 py-8 sm:px-6">
         {activeTab === 'simulator' && (
           <SimulatorView
             accounts={state.accounts}
