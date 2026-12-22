@@ -1,7 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-function installKinoMock({ lang = "es", device = "phone", visualResult = null, fetchHandler = null } = {}) {
+const COOKIE_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+function assertValidVisualBrowserOptions(opts) {
+  assert.equal(typeof opts, "object");
+  assert.equal(opts.url.startsWith("https://"), true);
+  assert.equal(opts.url.includes("/login"), false, "olympusxyz.com/login devuelve 404");
+  assert.equal("clearCookies" in opts, false, "clearCookies no es una opción válida en Kino");
+  if (opts.collect && opts.collect.cookies !== undefined) {
+    assert.equal(Array.isArray(opts.collect.cookies), true);
+    for (const name of opts.collect.cookies) {
+      assert.equal(COOKIE_NAME_RE.test(name), true, `Nombre de cookie inválido: ${name}`);
+    }
+  }
+}
+
+function installKinoMock({ lang = "es", device = "phone", visualOpen = null, visualResult = null, fetchHandler = null } = {}) {
   const store = new Map();
   globalThis.kino = {
     lang,
@@ -14,12 +29,16 @@ function installKinoMock({ lang = "es", device = "phone", visualResult = null, f
     },
     visualBrowser: {
       available: true,
-      open: async () => visualResult,
+      open: visualOpen || (async (opts) => {
+        assertValidVisualBrowserOptions(opts);
+        return visualResult;
+      }),
     },
     fetch: fetchHandler || (async (url) => {
       if (url.includes("/api/new-chapters")) {
         return jsonResp(200, {
           current_page: 1,
+          last_page: 1,
           data: [{ id: 10, name: "Obra Reciente", slug: "obra-reciente", cover: "/img/240/a.webp", type: "comic" }],
         });
       }
@@ -60,8 +79,15 @@ function textResp(status, text, headers = {}) {
   };
 }
 
-test("pantalla inicial usa Tab Bar, AppBar compacta con botón cambiar sitio y sin secretos", async () => {
-  installKinoMock();
+test("pantalla inicial usa Tab Bar, AppBar compacta con sitio unificado y maneja fallo de visualBrowser sin colgarse", async () => {
+  installKinoMock({
+    visualOpen: async (opts) => {
+      assertValidVisualBrowserOptions(opts);
+      const err = new Error("WebView no disponible");
+      err.code = "unavailable";
+      throw err;
+    },
+  });
   const plugin = await import("../../plugin.js?t=" + Date.now() + "a");
   const openRes = await plugin.screenEvent({ name: "open" }, { lang: "es", device: "phone" });
   const tree = await plugin.screen({ lang: "es", device: "phone", state: openRes.state });
@@ -75,10 +101,16 @@ test("pantalla inicial usa Tab Bar, AppBar compacta con botón cambiar sitio y s
 
   const dlgRes = await plugin.screenEvent({ name: "open_site_switcher" }, { lang: "es", device: "phone", state: openRes.state });
   assert.equal(Boolean(dlgRes.dialog), true);
-  assert.equal(dlgRes.dialog.buttons.length >= 2, true);
+  assert.equal(dlgRes.dialog.buttons.length, 1);
+  assert.equal(dlgRes.dialog.buttons[0].arg, "olympusscan");
+
+  // Si visualBrowser lanza unavailable, no se crashea ni congela y devuelve mensaje claro.
+  const connRes = await plugin.screenEvent({ name: "connect_account", arg: "olympusscan" }, { lang: "es", device: "phone", state: openRes.state });
+  assert.equal(typeof connRes.state.errorText, "string");
+  assert.equal(connRes.state.errorText.length > 0, true);
 });
 
-test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio borra estado pero conserva cookies", async () => {
+test("conecta dos cuentas aisladas en olympusscan unificado, migra zonaolympus y conserva cookies al limpiar vista", async () => {
   const store = installKinoMock({
     fetchHandler: async (url, opts) => {
       const cookie = (opts.headers && opts.headers.cookie) || "";
@@ -91,9 +123,6 @@ test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio 
         return textResp(200, "ok", { "set-cookie": "nuxt-session=" + sess + "; Path=/; HttpOnly" });
       }
       if (url.endsWith("/api/user")) {
-        if (url.includes("zonaolympus") && !cookie.includes("nuxt-session")) {
-          return jsonResp(401, { error: true, statusCode: 401, message: "Unauthorized" });
-        }
         if (cookie.includes("sess_alpha")) return jsonResp(200, { id: 101, username: "LectorAlfa" });
         if (cookie.includes("sess_beta")) return jsonResp(200, { id: 202, username: "LectorBeta" });
         return jsonResp(401, { error: true, statusCode: 401, message: "Unauthorized" });
@@ -111,7 +140,7 @@ test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio 
         });
       }
       if (url.includes("/api/series/serie-libre/chapters")) {
-        return jsonResp(200, { data: [{ id: 900, name: "1", published_at: "2026-12-20T00:00:00Z", read_by_auth: false }], meta: { last_page: 1, total: 1 } });
+        return jsonResp(200, { data: [{ id: 900, name: "1", published_at: "2026-12-20T00:00:00Z", read_by_auth: false }], meta: { current_page: 1, last_page: 1, total: 1 } });
       }
       if (url.includes("/api/series/serie-libre/status")) {
         return jsonResp(200, { data: { bookmarked: false, liked: false } });
@@ -123,22 +152,36 @@ test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio 
     },
   });
 
-  const plugin = await import("../../plugin.js?t=" + Date.now() + "b");
+  // Simular cuenta legada bajo "zonaolympus" para probar migración transparente.
+  store.set("accounts_index_v1", JSON.stringify([
+    { id: "acc_legacy", siteId: "zonaolympus", displayName: "CuentaLegada", status: "connected" },
+  ]));
 
-  globalThis.kino.visualBrowser.open = async () => ({
-    status: "done",
-    cookies: [{ name: "nuxt-session", value: "sess_alpha", domain: ".olympusxyz.com" }],
-  });
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "b");
+  const migrated = await plugin.proto_mangaAccounts_listAccounts({});
+  assert.equal(migrated[0].siteId, "olympusscan");
+
+  // Limpiar cuenta legada para probar conexión de dos cuentas nuevas con formato real de Kino ({ name: value }).
+  store.delete("accounts_index_v1");
+
+  globalThis.kino.visualBrowser.open = async (opts) => {
+    assertValidVisualBrowserOptions(opts);
+    assert.equal(opts.url, "https://olympusxyz.com/");
+    assert.deepEqual(opts.collect.cookies, ["nuxt-session", "cf_clearance", "__cf_bm"]);
+    return { status: "done", cookies: { "nuxt-session": "sess_alpha" } };
+  };
   await plugin.screenEvent({ name: "connect_account", arg: "olympusscan" }, { lang: "es", device: "phone" });
 
-  globalThis.kino.visualBrowser.open = async () => ({
-    status: "done",
-    cookies: [{ name: "nuxt-session", value: "sess_beta", domain: ".olympusxyz.com" }],
-  });
+  globalThis.kino.visualBrowser.open = async (opts) => {
+    assertValidVisualBrowserOptions(opts);
+    return { status: "done", cookies: { "nuxt-session": "sess_beta" } };
+  };
   await plugin.screenEvent({ name: "connect_account", arg: "olympusscan" }, { lang: "es", device: "phone" });
 
   const accounts = await plugin.proto_mangaAccounts_listAccounts({});
   assert.equal(accounts.length, 2);
+  assert.equal(accounts[0].siteId, "olympusscan");
+  assert.equal(accounts[1].siteId, "olympusscan");
   assert.equal(accounts[0].displayName, "LectorAlfa");
   assert.equal(accounts[1].displayName, "LectorBeta");
 
@@ -158,10 +201,10 @@ test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio 
   assert.equal(serAns.state.route, "series");
   assert.equal(serAns.state.selectedSeries.title, "Serie Libre");
 
-  // Al cambiar de sitio se limpia el estado anterior pero las cookies permanecen intactas.
+  // switch_site con el antiguo id "zonaolympus" normaliza a "olympusscan", limpia vista y conserva cookies.
   const beforeSessA = store.get("session_v1:" + accounts[0].id);
   const swAns = await plugin.screenEvent({ name: "switch_site", arg: "zonaolympus" }, { lang: "es", device: "phone", state: serAns.state });
-  assert.equal(swAns.state.activeSiteId, "zonaolympus");
+  assert.equal(swAns.state.activeSiteId, "olympusscan");
   assert.equal(swAns.state.route, "tabs");
   assert.equal(swAns.state.selectedSeries, null);
   assert.equal(swAns.state.searchQuery, "");
@@ -172,12 +215,66 @@ test("conecta dos cuentas aisladas, abre catálogo/series y al cambiar de sitio 
   assert.equal(store.has("session_v1:" + accounts[0].id), false);
 });
 
+test("paginación muestra 'Cargar más contenido' y cambia a 'No hay más que mostrar' al agotarse", async () => {
+  installKinoMock({
+    fetchHandler: async (url) => {
+      if (url.includes("/api/genres-statuses")) {
+        return jsonResp(200, { genres: [{ id: 1, name: "Acción" }] });
+      }
+      if (url.includes("/api/series?") && url.includes("page=1")) {
+        return jsonResp(200, {
+          data: { series: { current_page: 1, last_page: 2, data: [{ id: 1, slug: "uno", name: "Obra Uno", type: "comic" }] } },
+        });
+      }
+      if (url.includes("/api/series?") && url.includes("page=2")) {
+        return jsonResp(200, {
+          data: { series: { current_page: 2, last_page: 2, data: [{ id: 2, slug: "dos", name: "Obra Dos", type: "comic" }] } },
+        });
+      }
+      if (url.includes("/api/series/uno/chapters") && url.includes("page=1")) {
+        return jsonResp(200, {
+          data: [{ id: 101, name: "2", published_at: "2026-12-20", read_by_auth: false }],
+          meta: { current_page: 1, last_page: 2, total: 2 },
+        });
+      }
+      if (url.includes("/api/series/uno/chapters") && url.includes("page=2")) {
+        return jsonResp(200, {
+          data: [{ id: 100, name: "1", published_at: "2026-12-19", read_by_auth: false }],
+          meta: { current_page: 2, last_page: 2, total: 2 },
+        });
+      }
+      if (url.includes("/status")) return jsonResp(200, { data: { bookmarked: false, liked: false } });
+      return jsonResp(200, { data: [] });
+    },
+  });
+
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "c");
+  const cat1 = await plugin.screenEvent({ name: "nav_tab", arg: "site" }, { lang: "es", device: "phone" });
+  const tree1 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: cat1.state }));
+  assert.equal(tree1.includes("Obra Uno"), true);
+  assert.equal(tree1.includes("Cargar más contenido"), true);
+
+  const cat2 = await plugin.screenEvent({ name: "load_more_catalog" }, { lang: "es", device: "phone", state: cat1.state });
+  const tree2 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: cat2.state }));
+  assert.equal(tree2.includes("Obra Uno"), true);
+  assert.equal(tree2.includes("Obra Dos"), true);
+  assert.equal(tree2.includes("No hay más que mostrar"), true);
+
+  const ser1 = await plugin.screenEvent({ name: "open_series", arg: "comic:1" }, { lang: "es", device: "phone", state: cat2.state });
+  const serTree1 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: ser1.state }));
+  assert.equal(serTree1.includes("Cargar más contenido"), true);
+
+  const ser2 = await plugin.screenEvent({ name: "load_more_chapters" }, { lang: "es", device: "phone", state: ser1.state });
+  const serTree2 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: ser2.state }));
+  assert.equal(serTree2.includes("No hay más que mostrar"), true);
+});
+
 test("separa 401 de Nuxt (needs_login), desafío Cloudflare (needs_verification) y 502 (site_error)", async () => {
   let mode = "ok";
   installKinoMock({
     visualResult: {
       status: "done",
-      cookies: [{ name: "nuxt-session", value: "sess_ok", domain: "olympusxyz.com" }],
+      cookies: { "nuxt-session": "sess_ok" },
     },
     fetchHandler: async () => {
       if (mode === "ok") return jsonResp(200, { id: 1, username: "ReaderOne" });
@@ -187,7 +284,7 @@ test("separa 401 de Nuxt (needs_login), desafío Cloudflare (needs_verification)
     },
   });
 
-  const plugin = await import("../../plugin.js?t=" + Date.now() + "c");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "d");
   await plugin.screenEvent({ name: "connect_account", arg: "olympusscan" }, { lang: "es", device: "phone" });
   const [acc] = await plugin.proto_mangaAccounts_listAccounts({});
   assert.equal(acc.status, "connected");
@@ -207,7 +304,7 @@ test("separa 401 de Nuxt (needs_login), desafío Cloudflare (needs_verification)
 
 test("en inglés responde en en-US y en TV dibuja aviso experimental", async () => {
   installKinoMock({ lang: "en-US", device: "tv" });
-  const plugin = await import("../../plugin.js?t=" + Date.now() + "d");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "e");
   const openRes = await plugin.screenEvent({ name: "open" }, { lang: "en-US", device: "tv" });
   const tree = await plugin.screen({ lang: "en-US", device: "tv", state: openRes.state });
   assert.equal(tree.appBar.title, "Home");

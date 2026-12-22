@@ -35,7 +35,7 @@ export const PLUGIN_FILES: PluginFileEntry[] = [
     path: 'kino-plugin/test/plugin.test.mjs',
     label: 'kino-plugin/test/plugin.test.mjs',
     language: 'js',
-    description: '4 pruebas fuera de línea para AppBar, aislamiento SSO, 401/Cloudflare/502, en-US y TV.',
+    description: '5 pruebas fuera de línea para AppBar, visualBrowser seguro, OlympusScan unificado, paginación, 401/Cloudflare/502, en-US y TV.',
     content: pluginTestRaw,
     bytes: byteLength(pluginTestRaw),
   },

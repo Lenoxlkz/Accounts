@@ -356,7 +356,7 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
     resultingStatus: 'site_error',
     errorCode: 'rate_limited',
     actionButton: 'Reintentar',
-    explanation: 'Respeta un espaciado de 280 ms y reintenta solo lecturas GET seguras. No toca la sesión privada.',
+    explanation: 'Respeta un espaciado de 40 ms y reintenta solo lecturas GET seguras. No toca la sesión privada.',
     keepsSession: true,
   },
   {
@@ -376,7 +376,7 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
 export const SDK_VALIDATION_CHECKS = [
   {
     command: 'node sdk/validate.mjs .',
-    summary: 'Kino aceptaría este plugin (apiVersion 20, contrastes > 5:1, sin errores ni avisos críticos).',
+    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.0, contrastes > 5:1, sin errores ni avisos críticos).',
     result: 'Aprobado',
   },
   {
@@ -391,7 +391,7 @@ export const SDK_VALIDATION_CHECKS = [
   },
   {
     command: 'node --test ./kino-plugin/test/plugin.test.mjs',
-    summary: '4 de 4 pruebas en verde: aislamiento de 2 cuentas, SSO, 401/Cloudflare/502, en-US y TV.',
-    result: '4 / 4',
+    summary: '5 de 5 pruebas en verde: visualBrowser seguro, OlympusScan unificado, paginación, 401/Cloudflare/502, en-US y TV.',
+    result: '5 / 5',
   },
 ];

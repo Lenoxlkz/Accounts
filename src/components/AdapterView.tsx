@@ -107,7 +107,7 @@ export function AdapterView() {
             Endpoints del adaptador
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Todas las peticiones pasan por rate limiting de 280 ms. Los POST nunca se reintentan automáticamente.
+            Todas las peticiones pasan por rate limiting de 40 ms y lecturas paralelas. Los POST nunca se reintentan automáticamente.
           </p>
         </div>
 

@@ -53,7 +53,7 @@ interface SimulatorViewProps {
 
 type SimTab = 'home' | 'site' | 'settings';
 type SiteSubTab = 'catalog' | 'bookmarks' | 'history';
-type SimSiteId = 'olympusscan' | 'zonaolympus';
+type SimSiteId = 'olympusscan';
 
 interface SimSeries {
   id: number;
@@ -64,12 +64,23 @@ interface SimSeries {
   genre: string;
 }
 
+const HOME_PAGE_2: SimSeries[] = [
+  { id: 2210, title: 'Crónicas de la Torre Gris', type: 'comic', chapters: 88, status: 'Activo', genre: 'Fantasía' },
+  { id: 3045, title: 'Espada del Eclipse', type: 'comic', chapters: 18, status: 'Activo', genre: 'Artes marciales' },
+];
+
+const CATALOG_PAGE_2: SimSeries[] = [
+  { id: 2210, title: 'Crónicas de la Torre Gris', type: 'comic', chapters: 88, status: 'Activo', genre: 'Fantasía' },
+  { id: 3045, title: 'Espada del Eclipse', type: 'comic', chapters: 18, status: 'Activo', genre: 'Artes marciales' },
+  { id: 7290, title: 'Torre del retorno', type: 'novel', chapters: 112, status: 'Activo', genre: 'Reencarnación' },
+];
+
 const SIM_SITES: Record<SimSiteId, { id: SimSiteId; name: string; short: string; host: string; catalog: SimSeries[] }> = {
   olympusscan: {
     id: 'olympusscan',
     name: 'OlympusScan',
     short: 'Olympus',
-    host: 'olympusxyz.com',
+    host: 'olympusxyz.com · zonaolympus.unlimitedcalculators.com',
     catalog: [
       { id: 11, title: 'Academia de la Ascensión', type: 'comic', chapters: 199, status: 'Activo', genre: 'Acción' },
       { id: 1772, title: 'Oda de los Valientes', type: 'comic', chapters: 24, status: 'Activo', genre: 'Fantasía' },
@@ -77,18 +88,38 @@ const SIM_SITES: Record<SimSiteId, { id: SimSiteId; name: string; short: string;
       { id: 5831, title: 'Solo Leveling: Ragnarok', type: 'comic', chapters: 41, status: 'Activo', genre: 'Acción' },
     ],
   },
-  zonaolympus: {
-    id: 'zonaolympus',
-    name: 'ZonaOlympus',
-    short: 'Zona',
-    host: 'zonaolympus.unlimitedcalculators.com',
-    catalog: [
-      { id: 2210, title: 'Crónicas de la Torre Gris', type: 'comic', chapters: 88, status: 'Activo', genre: 'Fantasía' },
-      { id: 3045, title: 'Espada del Eclipse', type: 'comic', chapters: 18, status: 'Activo', genre: 'Artes marciales' },
-      { id: 7290, title: 'Torre del retorno', type: 'novel', chapters: 112, status: 'Activo', genre: 'Reencarnación' },
-    ],
-  },
 };
+
+function LoadMoreButton({
+  hasMore,
+  onLoadMore,
+  locale,
+}: {
+  hasMore: boolean;
+  onLoadMore: () => void;
+  locale: LocaleMode;
+}) {
+  if (hasMore) {
+    return (
+      <button
+        type="button"
+        onClick={onLoadMore}
+        className="w-full rounded-lg border border-white/[0.12] bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-100 hover:bg-white/[0.08]"
+      >
+        {locale === 'en-US' ? 'Load more content' : 'Cargar más contenido'}
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      disabled
+      className="w-full cursor-default rounded-lg border border-white/[0.05] bg-transparent px-3 py-2 text-xs font-medium text-slate-500"
+    >
+      {locale === 'en-US' ? 'Nothing more to show' : 'No hay más que mostrar'}
+    </button>
+  );
+}
 
 export function SimulatorView({
   accounts,
@@ -118,22 +149,67 @@ export function SimulatorView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [switchBanner, setSwitchBanner] = useState<string | null>(null);
   const [browserModal, setBrowserModal] = useState<{ mode: 'connect' | 'verify' | 'reader'; accountId: string | null; title: string } | null>(null);
+  const [homePage, setHomePage] = useState<1 | 2>(1);
+  const [catalogPage, setCatalogPage] = useState<1 | 2>(1);
+  const [bookmarksPage, setBookmarksPage] = useState<1 | 2>(1);
+  const [historyPage, setHistoryPage] = useState<1 | 2>(1);
+  const [chaptersPage, setChaptersPage] = useState<1 | 2>(1);
 
   const site = SIM_SITES[activeSiteId];
   const primaryAccount = accounts[0] ?? null;
 
+  const homeItems = useMemo(
+    () => (homePage === 2 ? [...site.catalog, ...HOME_PAGE_2] : site.catalog),
+    [site.catalog, homePage]
+  );
+
+  const allCatalogItems = useMemo(
+    () => (catalogPage === 2 ? [...site.catalog, ...CATALOG_PAGE_2] : site.catalog),
+    [site.catalog, catalogPage]
+  );
+
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return site.catalog.filter((s) => {
+    return allCatalogItems.filter((s) => {
       if (selectedGenre && s.genre !== selectedGenre) return false;
       if (q && !s.title.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [site.catalog, searchQuery, selectedGenre]);
+  }, [allCatalogItems, searchQuery, selectedGenre]);
 
-  const genres = useMemo(() => [...new Set(site.catalog.map((s) => s.genre))], [site.catalog]);
+  const genres = useMemo(() => [...new Set(allCatalogItems.map((s) => s.genre))], [allCatalogItems]);
 
-  // Al cambiar de sitio se borra TODO el estado visual/caché del sitio anterior,
+  const visibleBookmarks = useMemo(() => {
+    if (!primaryAccount) return [];
+    if (bookmarksPage === 2) {
+      return [
+        ...primaryAccount.library,
+        { id: 9102, slug: 'cronicas-de-la-torre-gris', title: 'Crónicas de la Torre Gris', type: 'comic' as const, coverUrl: '', updatedAt: '', bookmarked: true },
+      ];
+    }
+    return primaryAccount.library;
+  }, [primaryAccount, bookmarksPage]);
+
+  const visibleHistory = useMemo(() => {
+    if (!primaryAccount) return [];
+    if (historyPage === 2) {
+      return [
+        ...primaryAccount.history,
+        { chapterId: 66102, seriesId: 1772, seriesSlug: 'oda-de-los-valientes', seriesTitle: 'Oda de los Valientes', chapterName: 'Capítulo 24', type: 'comic' as const, readAt: '2026-12-18T11:00:00Z', markedRead: true },
+      ];
+    }
+    return primaryAccount.history;
+  }, [primaryAccount, historyPage]);
+
+  const resetPagination = () => {
+    setHomePage(1);
+    setCatalogPage(1);
+    setBookmarksPage(1);
+    setHistoryPage(1);
+    setChaptersPage(1);
+  };
+
+  // Al cambiar/recargar el sitio se borra TODO el estado visual/caché del sitio anterior,
   // pero las cookies/cuentas guardadas permanecen intactas.
   const handleSwitchSite = (nextSiteId: SimSiteId) => {
     setActiveSiteId(nextSiteId);
@@ -142,11 +218,12 @@ export function SimulatorView({
     setSearchQuery('');
     setSelectedGenre('');
     setLikedSeries({});
+    resetPagination();
     setSiteSubTab('catalog');
     setActiveTab('site');
     setShowSiteModal(false);
     setSwitchBanner(
-      `Cambiado a ${SIM_SITES[nextSiteId].name}: caché y vistas anteriores limpiadas. Cookies conservadas (${accounts.filter((a) => a.hasPrivateSession).length}).`
+      `Vista de ${SIM_SITES[nextSiteId].name} reiniciada: caché limpiada y cookies conservadas (${accounts.filter((a) => a.hasPrivateSession).length}).`
     );
     window.setTimeout(() => setSwitchBanner(null), 4000);
   };
@@ -356,7 +433,20 @@ export function SimulatorView({
                   </div>
                   <p className="text-xs font-semibold text-slate-300">Capítulos</p>
                   <div className="space-y-2">
-                    {[selectedSeries.chapters, Math.max(1, selectedSeries.chapters - 1), Math.max(1, selectedSeries.chapters - 2)].map((num) => (
+                    {(chaptersPage === 2
+                      ? [
+                          selectedSeries.chapters,
+                          Math.max(1, selectedSeries.chapters - 1),
+                          Math.max(1, selectedSeries.chapters - 2),
+                          Math.max(1, selectedSeries.chapters - 3),
+                          Math.max(1, selectedSeries.chapters - 4),
+                        ]
+                      : [
+                          selectedSeries.chapters,
+                          Math.max(1, selectedSeries.chapters - 1),
+                          Math.max(1, selectedSeries.chapters - 2),
+                        ]
+                    ).map((num) => (
                       <div key={num} className="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#131720] px-3.5 py-2.5">
                         <span className="text-xs font-medium text-slate-100">Capítulo {num}</span>
                         <button
@@ -369,6 +459,11 @@ export function SimulatorView({
                       </div>
                     ))}
                   </div>
+                  <LoadMoreButton
+                    hasMore={chaptersPage === 1}
+                    onLoadMore={() => setChaptersPage(2)}
+                    locale={locale}
+                  />
                 </div>
               ) : activeTab === 'home' ? (
                 <div className="space-y-4">
@@ -409,7 +504,7 @@ export function SimulatorView({
                   </div>
                   <p className="text-xs font-semibold text-slate-300">Capítulos recientes en {site.name}</p>
                   <div className={`grid gap-2.5 ${device === 'tv' ? 'grid-cols-3' : 'grid-cols-2'}`}>
-                    {site.catalog.map((item) => (
+                    {homeItems.map((item) => (
                       <div key={item.id} className="flex flex-col rounded-lg border border-white/[0.08] bg-[#131720] p-2.5">
                         <div className="flex h-20 items-center justify-center rounded-md bg-gradient-to-br from-[#2563EB]/25 to-[#0B0E14] text-blue-200/80">
                           <Bookmark className="h-5 w-5" aria-hidden="true" />
@@ -418,7 +513,10 @@ export function SimulatorView({
                         <p className="mt-0.5 text-[11px] text-slate-400">Cap. {item.chapters}</p>
                         <button
                           type="button"
-                          onClick={() => setSelectedSeries(item)}
+                          onClick={() => {
+                            setChaptersPage(1);
+                            setSelectedSeries(item);
+                          }}
                           className="mt-2 rounded-md bg-white/[0.06] py-1 text-[11px] font-medium text-slate-100 hover:bg-white/[0.12]"
                         >
                           Abrir
@@ -426,6 +524,11 @@ export function SimulatorView({
                       </div>
                     ))}
                   </div>
+                  <LoadMoreButton
+                    hasMore={homePage === 1}
+                    onLoadMore={() => setHomePage(2)}
+                    locale={locale}
+                  />
                 </div>
               ) : activeTab === 'site' ? (
                 <div className="space-y-3">
@@ -501,7 +604,10 @@ export function SimulatorView({
                             <p className="mt-0.5 text-[11px] text-slate-400">{item.genre} · {item.chapters} caps.</p>
                             <button
                               type="button"
-                              onClick={() => setSelectedSeries(item)}
+                              onClick={() => {
+                                setChaptersPage(1);
+                                setSelectedSeries(item);
+                              }}
                               className="mt-2 rounded-md bg-[#2563EB]/20 py-1 text-[11px] font-medium text-blue-200 hover:bg-[#2563EB]/30"
                             >
                               Abrir serie
@@ -509,6 +615,11 @@ export function SimulatorView({
                           </div>
                         ))}
                       </div>
+                      <LoadMoreButton
+                        hasMore={catalogPage === 1}
+                        onLoadMore={() => setCatalogPage(2)}
+                        locale={locale}
+                      />
                     </div>
                   ) : siteSubTab === 'bookmarks' ? (
                     !primaryAccount ? (
@@ -525,7 +636,7 @@ export function SimulatorView({
                       </div>
                     ) : (
                       <div className="space-y-2">
-                        {primaryAccount.library.map((b) => (
+                        {visibleBookmarks.map((b) => (
                           <div key={b.id} className="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#131720] px-3 py-2.5">
                             <div>
                               <p className="text-xs font-semibold text-white">{b.title}</p>
@@ -533,13 +644,21 @@ export function SimulatorView({
                             </div>
                             <button
                               type="button"
-                              onClick={() => setSelectedSeries({ id: b.id, title: b.title, type: b.type, chapters: 40, status: 'Activo', genre: 'Acción' })}
+                              onClick={() => {
+                                setChaptersPage(1);
+                                setSelectedSeries({ id: b.id, title: b.title, type: b.type, chapters: 40, status: 'Activo', genre: 'Acción' });
+                              }}
                               className="rounded-md bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-100"
                             >
                               Abrir
                             </button>
                           </div>
                         ))}
+                        <LoadMoreButton
+                          hasMore={bookmarksPage === 1}
+                          onLoadMore={() => setBookmarksPage(2)}
+                          locale={locale}
+                        />
                       </div>
                     )
                   ) : !primaryAccount ? (
@@ -548,7 +667,7 @@ export function SimulatorView({
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {primaryAccount.history.map((h) => (
+                      {visibleHistory.map((h) => (
                         <div key={h.chapterId} className="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#131720] px-3 py-2.5">
                           <div>
                             <p className="text-xs font-semibold text-white">{h.seriesTitle}</p>
@@ -556,13 +675,21 @@ export function SimulatorView({
                           </div>
                           <button
                             type="button"
-                            onClick={() => setSelectedSeries({ id: h.seriesId, title: h.seriesTitle, type: h.type, chapters: 40, status: 'Activo', genre: 'Acción' })}
+                            onClick={() => {
+                              setChaptersPage(1);
+                              setSelectedSeries({ id: h.seriesId, title: h.seriesTitle, type: h.type, chapters: 40, status: 'Activo', genre: 'Acción' });
+                            }}
                             className="rounded-md bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-100"
                           >
                             Abrir
                           </button>
                         </div>
                       ))}
+                      <LoadMoreButton
+                        hasMore={historyPage === 1}
+                        onLoadMore={() => setHistoryPage(2)}
+                        locale={locale}
+                      />
                     </div>
                   )}
                 </div>
@@ -747,6 +874,7 @@ export function SimulatorView({
                   setSelectedChapter(null);
                   setSearchQuery('');
                   setSelectedGenre('');
+                  resetPagination();
                   onReset();
                 }}
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/[0.05]"
@@ -790,7 +918,7 @@ export function SimulatorView({
               </button>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              Se limpia el catálogo, filtros y serie abierta del sitio anterior. Tus cookies quedan intactas.
+              olympusxyz.com y zonaolympus.unlimitedcalculators.com son el mismo sitio (OlympusScan) y comparten cuenta. Al recargar o cambiar de sitio se limpia el catálogo y vista actual, conservando tus cookies.
             </p>
             <div className="mt-3 space-y-2">
               {(Object.values(SIM_SITES)).map((s) => (
@@ -798,13 +926,13 @@ export function SimulatorView({
                   key={s.id}
                   type="button"
                   onClick={() => handleSwitchSite(s.id)}
-                  className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs font-medium ${s.id === activeSiteId ? 'border-[#3B82F6] bg-[#2563EB]/20 text-white' : 'border-white/[0.08] bg-[#0B0E14] text-slate-200 hover:border-white/[0.2]'}`}
+                  className={`flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium ${s.id === activeSiteId ? 'border-[#3B82F6] bg-[#2563EB]/20 text-white' : 'border-white/[0.08] bg-[#0B0E14] text-slate-200 hover:border-white/[0.2]'}`}
                 >
-                  <span>
+                  <span className="min-w-0 flex-1">
                     {s.name}
-                    <span className="block font-mono text-[10px] font-normal text-slate-400">{s.host}</span>
+                    <span className="block break-words font-mono text-[10px] font-normal text-slate-400">{s.host}</span>
                   </span>
-                  {s.id === activeSiteId && <Check className="h-4 w-4 text-[#60A5FA]" aria-hidden="true" />}
+                  {s.id === activeSiteId && <Check className="h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />}
                 </button>
               ))}
             </div>

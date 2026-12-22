@@ -1,16 +1,17 @@
-// Cuentas de Manga — Plugin de Kino (QuickJS ES Module)
+// Cuentas de Manga — Plugin de Kino v0.3.0 (QuickJS ES Module)
 // Sin globals de Node ni navegador: usa únicamente kino.fetch, kino.sleep,
 // kino.storage, kino.visualBrowser, kino.lang y kino.error.
 
 const STORAGE_INDEX_KEY = "accounts_index_v1";
 const STORAGE_SESSION_PREFIX = "session_v1:";
 const STORAGE_PREFS_KEY = "prefs_v1";
-const RATE_LIMIT_MS = 280;
-const MAX_GET_RETRIES = 2;
+const RATE_LIMIT_MS = 40;
+const MAX_GET_RETRIES = 1;
 const DEFAULT_SITE_ID = "olympusscan";
+const OLYMPUS_COOKIE_NAMES = ["nuxt-session", "cf_clearance", "__cf_bm"];
 
-// Registro de sitios: agregar un nuevo sitio aquí lo muestra automáticamente
-// en el modal "Cambiar sitio" y aísla sus datos y cookies.
+// Registro único de sitios: olympusxyz.com (login/perfil) y
+// zonaolympus.unlimitedcalculators.com (catálogo/API) pertenecen al MISMO sitio.
 const SITES = {
   olympusscan: {
     id: "olympusscan",
@@ -18,21 +19,13 @@ const SITES = {
     shortName: "Olympus",
     authHost: "olympusxyz.com",
     appHost: "zonaolympus.unlimitedcalculators.com",
-    subtitleEs: "olympusxyz.com · Catálogo, capítulos y cuentas",
-    subtitleEn: "olympusxyz.com · Catalog, chapters and accounts",
-  },
-  zonaolympus: {
-    id: "zonaolympus",
-    name: "ZonaOlympus",
-    shortName: "Zona",
-    authHost: "zonaolympus.unlimitedcalculators.com",
-    appHost: "zonaolympus.unlimitedcalculators.com",
-    subtitleEs: "zonaolympus.unlimitedcalculators.com · Espejo directo",
-    subtitleEn: "zonaolympus.unlimitedcalculators.com · Direct mirror",
+    loginUrl: "https://olympusxyz.com/",
+    subtitleEs: "olympusxyz.com · zonaolympus (mismo sitio y cuenta)",
+    subtitleEn: "olympusxyz.com · zonaolympus (same site and account)",
   },
 };
 
-const SITE_ORDER = ["olympusscan", "zonaolympus"];
+const SITE_ORDER = ["olympusscan"];
 
 // Caché volátil en memoria por sitio activo.
 // Al cambiar de sitio con switch_site se borra POR COMPLETO, sin tocar cookies.
@@ -43,28 +36,37 @@ function createEmptyRuntime(siteId) {
   return {
     siteId: SITES[siteId] ? siteId : DEFAULT_SITE_ID,
     homeLoaded: false,
+    homePage: 1,
+    homeHasMore: true,
     newChapters: [],
     catalogLoaded: false,
     catalogKey: "",
     catalogItems: [],
     catalogPage: 1,
     catalogLastPage: 1,
+    catalogHasMore: true,
     genresLoaded: false,
     genres: [],
     seriesListLoaded: false,
     seriesList: [],
     bookmarksLoaded: false,
     bookmarksAccountId: null,
+    bookmarksPage: 1,
+    bookmarksHasMore: true,
     bookmarks: [],
     historyLoaded: false,
     historyAccountId: null,
+    historyPage: 1,
+    historyHasMore: true,
     history: [],
     seriesDetailKey: "",
+    seriesDetailCacheKey: "",
     seriesDetail: null,
     chapters: [],
     chaptersPage: 1,
     chaptersLastPage: 1,
     chaptersTotal: 0,
+    chaptersHasMore: false,
     seriesStatus: { bookmarked: false, liked: false },
     chapterPagesKey: "",
     chapterPages: [],
@@ -120,7 +122,7 @@ function safeId(prefix) {
 function redactText(text) {
   if (!text) return "";
   return String(text)
-    .replace(/(nuxt-session|cf_clearance|session|token|password|cookie)\s*[:=]\s*[^\s;,"']+/gi, "$1=[redacted]")
+    .replace(/(nuxt-session|cf_clearance|__cf_bm|session|token|password|cookie)\s*[:=]\s*[^\s;,"']+/gi, "$1=[redacted]")
     .slice(0, 240);
 }
 
@@ -132,6 +134,11 @@ function makeKinoError(code, userMessage) {
   err.code = code;
   err.userMessage = userMessage || code;
   return err;
+}
+
+function normalizeSiteId(raw) {
+  if (raw === "zonaolympus") return DEFAULT_SITE_ID;
+  return SITES[raw] ? raw : DEFAULT_SITE_ID;
 }
 
 function parseArg(rawArg, rawArgs) {
@@ -167,8 +174,7 @@ function cleanSlug(slug) {
 }
 
 function seriesPathSlug(type, slug) {
-  const s = cleanSlug(slug);
-  return normalizeType(type) + "-" + s;
+  return normalizeType(type) + "-" + cleanSlug(slug);
 }
 
 function shortDate(iso) {
@@ -179,20 +185,40 @@ function shortDate(iso) {
 
 function cleanText(raw, maxLen) {
   if (!raw || typeof raw !== "string") return "";
-  const stripped = raw
+  return raw
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
     .replace(/\s+/g, " ")
-    .trim();
-  return stripped.slice(0, maxLen || 280);
+    .trim()
+    .slice(0, maxLen || 280);
+}
+
+function dedupeByKey(existing, incoming, keyFn) {
+  const seen = Object.create(null);
+  const out = [];
+  for (let i = 0; i < existing.length; i++) {
+    const k = keyFn(existing[i]);
+    if (!seen[k]) {
+      seen[k] = true;
+      out.push(existing[i]);
+    }
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const k = keyFn(incoming[i]);
+    if (!seen[k]) {
+      seen[k] = true;
+      out.push(incoming[i]);
+    }
+  }
+  return out;
 }
 
 function indexItem(item) {
   if (!item || !item.slug) return "";
-  const key = normalizeType(item.type) + ":" + (item.id || cleanSlug(item.slug)).toString().slice(0, 48);
+  const key = normalizeType(item.type) + ":" + String(item.id || cleanSlug(item.slug)).slice(0, 48);
   runtime.itemIndex[key] = {
     id: Number(item.id) || 0,
     slug: cleanSlug(item.slug),
@@ -209,12 +235,11 @@ function indexItem(item) {
 function resolveIndexedItem(key) {
   if (!key) return null;
   if (runtime.itemIndex[key]) return runtime.itemIndex[key];
-  // Búsqueda directa en listas en memoria como respaldo
   const all = [].concat(runtime.catalogItems, runtime.newChapters, runtime.bookmarks, runtime.history);
   for (let i = 0; i < all.length; i++) {
     const it = all[i];
     if (!it) continue;
-    const candidate = normalizeType(it.type) + ":" + (it.id || cleanSlug(it.slug)).toString().slice(0, 48);
+    const candidate = normalizeType(it.type) + ":" + String(it.id || cleanSlug(it.slug)).slice(0, 48);
     if (candidate === key || cleanSlug(it.slug) === key) return it;
   }
   return null;
@@ -240,7 +265,18 @@ async function writeJsonStorage(key, value) {
 
 async function getAccountsIndex() {
   const list = await readJsonStorage(STORAGE_INDEX_KEY, []);
-  return Array.isArray(list) ? list : [];
+  if (!Array.isArray(list)) return [];
+  // Migración transparente: cualquier cuenta guardada bajo el antiguo "zonaolympus"
+  // se unifica bajo "olympusscan" porque es el mismo sitio.
+  let changed = false;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].siteId === "zonaolympus") {
+      list[i].siteId = DEFAULT_SITE_ID;
+      changed = true;
+    }
+  }
+  if (changed) await writeJsonStorage(STORAGE_INDEX_KEY, list);
+  return list;
 }
 
 async function saveAccountsIndex(list) {
@@ -249,12 +285,14 @@ async function saveAccountsIndex(list) {
 
 async function getPrefs() {
   const prefs = await readJsonStorage(STORAGE_PREFS_KEY, {});
-  const siteId = prefs && SITES[prefs.activeSiteId] ? prefs.activeSiteId : DEFAULT_SITE_ID;
-  const activeAccountBySite =
-    prefs && prefs.activeAccountBySite && typeof prefs.activeAccountBySite === "object"
-      ? prefs.activeAccountBySite
-      : {};
-  return { activeSiteId: siteId, activeAccountBySite };
+  const activeSiteId = normalizeSiteId(prefs && prefs.activeSiteId);
+  const rawMap = prefs && prefs.activeAccountBySite && typeof prefs.activeAccountBySite === "object"
+    ? prefs.activeAccountBySite
+    : {};
+  const activeAccountBySite = {};
+  if (rawMap.olympusscan) activeAccountBySite.olympusscan = rawMap.olympusscan;
+  else if (rawMap.zonaolympus) activeAccountBySite.olympusscan = rawMap.zonaolympus;
+  return { activeSiteId, activeAccountBySite };
 }
 
 async function savePrefs(prefs) {
@@ -281,14 +319,15 @@ async function removeAccountSession(accountId) {
   try {
     await kino.storage.remove(STORAGE_SESSION_PREFIX + accountId);
   } catch {
-    // Si la clave no existía, ignorar.
+    // Si no existía, ignorar.
   }
 }
 
 function getActiveAccount(accounts, prefs, siteId) {
-  const siteAccounts = accounts.filter((a) => a.siteId === siteId || (siteId === "zonaolympus" && a.siteId === "olympusscan"));
+  const norm = normalizeSiteId(siteId);
+  const siteAccounts = accounts.filter((a) => normalizeSiteId(a.siteId) === norm);
   if (siteAccounts.length === 0) return null;
-  const chosenId = prefs && prefs.activeAccountBySite && prefs.activeAccountBySite[siteId];
+  const chosenId = prefs && prefs.activeAccountBySite && prefs.activeAccountBySite[norm];
   if (chosenId) {
     const found = siteAccounts.find((a) => a.id === chosenId);
     if (found) return found;
@@ -298,7 +337,7 @@ function getActiveAccount(accounts, prefs, siteId) {
 }
 
 // ---------------------------------------------------------------------------
-// Manejo de cookies aisladas por cuenta y host
+// Cookies aisladas por cuenta y host
 // ---------------------------------------------------------------------------
 function hostOfUrl(url) {
   const m = String(url || "").match(/^https?:\/\/([^/:?#]+)/i);
@@ -345,6 +384,29 @@ function applyCookiesToJar(jar, host, cookies) {
   }
 }
 
+function applyCollectedCookies(jar, site, rawCookies) {
+  if (!rawCookies) return;
+  // Kino real devuelve un objeto plano { "nuxt-session": "...", "cf_clearance": "..." }.
+  if (!Array.isArray(rawCookies) && typeof rawCookies === "object") {
+    const pairs = Object.keys(rawCookies)
+      .filter((k) => rawCookies[k] !== undefined && rawCookies[k] !== null && rawCookies[k] !== "")
+      .map((k) => ({ name: k, value: String(rawCookies[k]) }));
+    if (pairs.length > 0) {
+      applyCookiesToJar(jar, site.authHost, pairs);
+      applyCookiesToJar(jar, site.appHost, pairs);
+    }
+    return;
+  }
+  if (Array.isArray(rawCookies)) {
+    for (let i = 0; i < rawCookies.length; i++) {
+      const c = rawCookies[i];
+      if (!c || !c.name) continue;
+      const domain = String(c.domain || site.authHost).toLowerCase();
+      applyCookiesToJar(jar, domain, [{ name: c.name, value: c.value }]);
+    }
+  }
+}
+
 function buildCookieHeader(jar, host) {
   if (!jar || !host) return "";
   const h = host.toLowerCase();
@@ -383,7 +445,7 @@ function readHeader(headers, name) {
 }
 
 // ---------------------------------------------------------------------------
-// Cliente HTTP con rate limiting y reintentos solo en GET
+// Cliente HTTP rápido con reintento único solo en GET transitorio
 // ---------------------------------------------------------------------------
 async function waitRateLimit() {
   const now = Date.now();
@@ -434,14 +496,14 @@ async function rawFetch(url, options) {
         attempt < maxAttempts - 1 &&
         (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)
       ) {
-        if (typeof kino.sleep === "function") await kino.sleep(350 * (attempt + 1));
+        if (typeof kino.sleep === "function") await kino.sleep(250);
         continue;
       }
       return res;
     } catch (err) {
       lastErr = err;
       if (method === "GET" && attempt < maxAttempts - 1) {
-        if (typeof kino.sleep === "function") await kino.sleep(300 * (attempt + 1));
+        if (typeof kino.sleep === "function") await kino.sleep(200);
         continue;
       }
     }
@@ -484,17 +546,16 @@ async function readJsonSafe(res) {
 }
 
 // ---------------------------------------------------------------------------
-// Adaptador OlympusScan / ZonaOlympus
+// Adaptador unificado OlympusScan (olympusxyz.com + zonaolympus)
 // ---------------------------------------------------------------------------
 function siteOf(siteId) {
-  return SITES[siteId] || SITES[DEFAULT_SITE_ID];
+  return SITES[normalizeSiteId(siteId)];
 }
 
 async function syncSso(site, jar) {
   if (!site || site.authHost === site.appHost) return;
   try {
-    const codeUrl = "https://" + site.authHost + "/api/sso/code";
-    const codeRes = await rawFetch(codeUrl, {
+    const codeRes = await rawFetch("https://" + site.authHost + "/api/sso/code", {
       method: "POST",
       jar,
       headers: { origin: "https://" + site.authHost, referer: "https://" + site.authHost + "/" },
@@ -502,7 +563,6 @@ async function syncSso(site, jar) {
     const codeData = await readJsonSafe(codeRes);
     const code = codeData.json && (codeData.json.code || (codeData.json.data && codeData.json.data.code));
     if (!code) {
-      // Fallback: algunos entornos mantienen una cookie equivalente.
       const authCookies = jar[site.authHost] || {};
       if (Object.keys(authCookies).length > 0 && !jar[site.appHost]) {
         jar[site.appHost] = Object.assign({}, authCookies);
@@ -517,7 +577,6 @@ async function syncSso(site, jar) {
       "&to=" +
       encodeURIComponent("/");
     await rawFetch(consumeUrl, { method: "GET", jar, accept: "text/html,application/json" });
-    // Si el 302 fue opaco y no expuso set-cookie en el sandbox, mantener aislamiento por cuenta.
     if (!jar[site.appHost] || Object.keys(jar[site.appHost]).length === 0) {
       const authCookies = jar[site.authHost] || {};
       if (Object.keys(authCookies).length > 0) {
@@ -546,9 +605,8 @@ async function validateSession(siteId, jar) {
       return { ok: false, status: failure.status, errorCode: failure.errorCode, displayName: null };
     }
     const user = json && (json.data || json.user || json);
-    const hasId = user && (user.id !== null && user.id !== undefined && user.id !== "");
-    const isGuest = !user || user.guest === true || !hasId;
-    if (isGuest) {
+    const hasId = user && user.id !== null && user.id !== undefined && user.id !== "";
+    if (!user || user.guest === true || !hasId) {
       return { ok: false, status: "needs_login", errorCode: "guest_session", displayName: null };
     }
     const name = String(user.username || user.name || user.display_name || "Usuario " + user.id).slice(0, 60);
@@ -567,7 +625,8 @@ function normalizeSeriesItem(raw, appHost, fallbackType) {
   const coverUrl = normalizeCoverUrl(raw.cover || (raw.series && raw.series.cover) || "", appHost);
   const statusName = raw.status && typeof raw.status === "object" ? String(raw.status.name || "") : "";
   const chapterCount = Number(raw.chapter_count || (raw.series && raw.series.chapter_count) || 0);
-  const latestCh = Array.isArray(raw.last_chapters) && raw.last_chapters[0] ? String(raw.last_chapters[0].name || "") : "";
+  const latestCh =
+    Array.isArray(raw.last_chapters) && raw.last_chapters[0] ? String(raw.last_chapters[0].name || "") : "";
   const item = {
     id: Number(raw.id || (raw.series && raw.series.id) || 0),
     slug,
@@ -583,21 +642,24 @@ function normalizeSeriesItem(raw, appHost, fallbackType) {
   return item;
 }
 
-async function fetchNewChapters(siteId, jar) {
+async function fetchNewChapters(siteId, page, jar) {
   const site = siteOf(siteId);
-  const res = await rawFetch("https://" + site.appHost + "/api/new-chapters?page=1", {
+  const p = Math.max(1, Number(page) || 1);
+  const res = await rawFetch("https://" + site.appHost + "/api/new-chapters?page=" + p, {
     method: "GET",
     jar,
   });
-  if (res.status !== 200) return [];
+  if (res.status !== 200) return { items: [], hasMore: false, page: p };
   const { json } = await readJsonSafe(res);
   const arr = (json && Array.isArray(json.data) && json.data) || (Array.isArray(json) ? json : []);
-  const out = [];
+  const items = [];
   for (let i = 0; i < arr.length; i++) {
     const it = normalizeSeriesItem(arr[i], site.appHost, "comic");
-    if (it) out.push(it);
+    if (it) items.push(it);
   }
-  return out;
+  const lastPage = json && Number(json.last_page) ? Number(json.last_page) : null;
+  const hasMore = lastPage !== null ? p < lastPage : items.length > 0;
+  return { items, hasMore, page: p };
 }
 
 async function fetchGenres(siteId) {
@@ -650,7 +712,7 @@ async function fetchCatalog(siteId, opts, jar) {
       items: filtered.slice(start, start + perPage),
       page: safePage,
       lastPage,
-      total: filtered.length,
+      hasMore: safePage < lastPage,
     };
   }
 
@@ -666,9 +728,7 @@ async function fetchCatalog(siteId, opts, jar) {
   if (genreId) url += "&genres=" + encodeURIComponent(String(genreId));
 
   const res = await rawFetch(url, { method: "GET", jar });
-  if (res.status !== 200) {
-    throw makeKinoError("unavailable", "HTTP " + res.status);
-  }
+  if (res.status !== 200) throw makeKinoError("unavailable", "HTTP " + res.status);
   const { json } = await readJsonSafe(res);
   const bucket =
     (json && json.data && json.data.series) ||
@@ -682,11 +742,12 @@ async function fetchCatalog(siteId, opts, jar) {
     const it = normalizeSeriesItem(arr[i], site.appHost, type);
     if (it) items.push(it);
   }
+  const lastPage = Number(bucket.last_page) || page;
   return {
     items,
     page: Number(bucket.current_page) || page,
-    lastPage: Number(bucket.last_page) || 1,
-    total: Number(bucket.total) || items.length,
+    lastPage,
+    hasMore: (Number(bucket.current_page) || page) < lastPage && items.length > 0,
   };
 }
 
@@ -694,7 +755,6 @@ function parseNuxtSynopsisAndGenres(html, appHost) {
   const result = { summary: "", genres: [], coverUrl: "" };
   const descMatch = String(html || "").match(/<meta[^>]*name="description"[^>]*content="([^"]+)"/i);
   if (descMatch) result.summary = cleanText(descMatch[1], 360);
-
   const nuxtMatch = String(html || "").match(/<script[^>]*id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
   if (!nuxtMatch) return result;
   try {
@@ -723,19 +783,18 @@ function parseNuxtSynopsisAndGenres(html, appHost) {
       }
     }
   } catch {
-    // Si cambia el HTML de Nuxt, mantenemos la descripción del meta tag.
+    // Mantener meta description.
   }
   return result;
 }
 
-async function fetchSeriesDetailAndChapters(siteId, series, page, direction, jar) {
+async function fetchSeriesChaptersPage(siteId, series, page, direction, jar) {
   const site = siteOf(siteId);
   const slug = cleanSlug(series.slug);
   const type = normalizeType(series.type);
   const dir = direction === "asc" ? "asc" : "desc";
   const p = Math.max(1, Number(page) || 1);
-
-  const chaptersUrl =
+  const url =
     "https://" +
     site.appHost +
     "/api/series/" +
@@ -746,74 +805,98 @@ async function fetchSeriesDetailAndChapters(siteId, series, page, direction, jar
     dir +
     "&type=" +
     encodeURIComponent(type);
+  const chRes = await rawFetch(url, { method: "GET", jar });
+  if (chRes.status !== 200) return { chapters: [], page: p, lastPage: p, total: 0, hasMore: false };
+  const { json } = await readJsonSafe(chRes);
+  const arr = (json && Array.isArray(json.data) && json.data) || [];
+  const chapters = arr.map((c) => ({
+    id: Number(c.id) || 0,
+    name: String(c.name || ""),
+    publishedAt: shortDate(c.published_at || ""),
+    readByAuth: Boolean(c.read_by_auth),
+  }));
+  const meta = (json && json.meta) || {};
+  const lastPage = Number(meta.last_page) || p;
+  const total = Number(meta.total) || chapters.length;
+  return {
+    chapters,
+    page: p,
+    lastPage,
+    total,
+    hasMore: p < lastPage && chapters.length > 0,
+  };
+}
 
-  const chRes = await rawFetch(chaptersUrl, { method: "GET", jar });
-  let chapters = [];
-  let lastPage = 1;
-  let total = 0;
-  if (chRes.status === 200) {
-    const { json } = await readJsonSafe(chRes);
-    const arr = (json && Array.isArray(json.data) && json.data) || [];
-    chapters = arr.map((c) => ({
-      id: Number(c.id) || 0,
-      name: String(c.name || ""),
-      publishedAt: shortDate(c.published_at || ""),
-      readByAuth: Boolean(c.read_by_auth),
-    }));
-    if (json && json.meta) {
-      lastPage = Number(json.meta.last_page) || 1;
-      total = Number(json.meta.total) || chapters.length;
-    } else {
-      total = chapters.length;
-    }
-  }
+async function fetchSeriesDetailParallel(siteId, series, direction, jar) {
+  const site = siteOf(siteId);
+  const slug = cleanSlug(series.slug);
+  const type = normalizeType(series.type);
+  const cacheKey = type + ":" + slug;
+  const needHtml = runtime.seriesDetailCacheKey !== cacheKey;
+
+  // Ejecutar peticiones independientes EN PARALELO para reducir la espera al mínimo.
+  const tasks = [
+    fetchSeriesChaptersPage(siteId, series, 1, direction, jar),
+    rawFetch("https://" + site.appHost + "/api/series/" + encodeURIComponent(slug) + "/status", {
+      method: "GET",
+      jar,
+    }).catch(() => null),
+    needHtml
+      ? rawFetch(
+          "https://" + site.appHost + "/series/" + encodeURIComponent(seriesPathSlug(type, slug)),
+          { method: "GET", jar, accept: "text/html" }
+        ).catch(() => null)
+      : Promise.resolve(null),
+  ];
+
+  const [chData, stRes, htmlRes] = await Promise.all(tasks);
 
   let status = { bookmarked: false, liked: false };
-  try {
-    const stRes = await rawFetch(
-      "https://" + site.appHost + "/api/series/" + encodeURIComponent(slug) + "/status",
-      { method: "GET", jar }
-    );
-    if (stRes.status === 200) {
+  if (stRes && stRes.status === 200) {
+    try {
       const { json } = await readJsonSafe(stRes);
       const d = (json && json.data) || json || {};
       status = { bookmarked: Boolean(d.bookmarked), liked: Boolean(d.liked) };
+    } catch {
+      // Sin bloquear detalle.
     }
-  } catch {
-    // Sin bloquear la vista de detalle.
   }
 
-  let detail = {
-    id: series.id || 0,
-    slug,
-    title: series.title || slug,
-    type,
-    coverUrl: series.coverUrl || "",
-    summary: "",
-    genres: [],
-  };
+  let detail =
+    runtime.seriesDetailCacheKey === cacheKey && runtime.seriesDetail
+      ? runtime.seriesDetail
+      : {
+          id: series.id || 0,
+          slug,
+          title: series.title || slug,
+          type,
+          coverUrl: series.coverUrl || "",
+          summary: "",
+          genres: [],
+        };
 
-  if (runtime.seriesDetailKey === type + ":" + slug && runtime.seriesDetail) {
-    detail = runtime.seriesDetail;
-  } else {
+  if (htmlRes && htmlRes.status === 200) {
     try {
-      const htmlRes = await rawFetch(
-        "https://" + site.appHost + "/series/" + encodeURIComponent(seriesPathSlug(type, slug)),
-        { method: "GET", jar, accept: "text/html" }
-      );
-      if (htmlRes.status === 200) {
-        const html = await htmlRes.text();
-        const extra = parseNuxtSynopsisAndGenres(html, site.appHost);
-        detail.summary = extra.summary;
-        detail.genres = extra.genres;
-        if (!detail.coverUrl && extra.coverUrl) detail.coverUrl = extra.coverUrl;
-      }
+      const html = await htmlRes.text();
+      const extra = parseNuxtSynopsisAndGenres(html, site.appHost);
+      detail.summary = extra.summary;
+      detail.genres = extra.genres;
+      if (!detail.coverUrl && extra.coverUrl) detail.coverUrl = extra.coverUrl;
     } catch {
       // Sinopsis opcional.
     }
   }
 
-  return { detail, chapters, page: p, lastPage, total, status };
+  return {
+    detail,
+    cacheKey,
+    chapters: chData.chapters,
+    page: chData.page,
+    lastPage: chData.lastPage,
+    total: chData.total,
+    hasMore: chData.hasMore,
+    status,
+  };
 }
 
 async function fetchChapterPages(siteId, series, chapter, jar, lang) {
@@ -831,8 +914,8 @@ async function fetchChapterPages(siteId, series, chapter, jar, lang) {
         pages: [],
         notice: tr(
           lang,
-          "Usa Leer en ventana web para abrir este capítulo con tu sesión.",
-          "Use Read in web window to open this chapter with your session."
+          "Toca Leer en ventana web para abrir este capítulo con tu sesión.",
+          "Tap Read in web window to open this chapter with your session."
         ),
       };
     }
@@ -850,9 +933,7 @@ async function fetchChapterPages(siteId, series, chapter, jar, lang) {
             if (Array.isArray(pArr)) {
               for (let j = 0; j < pArr.length; j++) {
                 const val = deref(pArr[j]);
-                if (typeof val !== "string") continue;
-                // Descartar placeholders /cp/cp-*.jpg que OlympusScan devuelve sin JS.
-                if (/\/cp\/cp-\d+\.jpg/i.test(val)) continue;
+                if (typeof val !== "string" || /\/cp\/cp-\d+\.jpg/i.test(val)) continue;
                 const full = normalizeCoverUrl(val, site.appHost);
                 if (full && !pages.includes(full)) pages.push(full);
               }
@@ -869,8 +950,8 @@ async function fetchChapterPages(siteId, series, chapter, jar, lang) {
         pages: [],
         notice: tr(
           lang,
-          "Este sitio carga las páginas del capítulo con su propio lector web. Toca Leer en ventana web para abrirlo completo con tu cuenta.",
-          "This site loads chapter pages through its own web reader. Tap Read in web window to open it with your account."
+          "OlympusScan carga las páginas con su lector web. Toca Leer en ventana web para abrir el capítulo completo.",
+          "OlympusScan loads pages through its web reader. Tap Read in web window to open the full chapter."
         ),
       };
     }
@@ -890,11 +971,12 @@ async function fetchChapterPages(siteId, series, chapter, jar, lang) {
 async function fetchBookmarksForAccount(siteId, account, page) {
   const site = siteOf(siteId);
   const sess = await getAccountSession(account.id);
-  if (!sess) return [];
-  const res = await rawFetch(
-    "https://" + site.appHost + "/api/user/bookmarks?page=" + Math.max(1, Number(page) || 1),
-    { method: "GET", jar: sess.cookiesByHost }
-  );
+  if (!sess) return { items: [], hasMore: false, page: 1 };
+  const p = Math.max(1, Number(page) || 1);
+  const res = await rawFetch("https://" + site.appHost + "/api/user/bookmarks?page=" + p, {
+    method: "GET",
+    jar: sess.cookiesByHost,
+  });
   if (res.status !== 200) {
     const failure = classifyHttpFailure(res.status, res.headers, await res.text());
     throw makeKinoError(
@@ -904,18 +986,23 @@ async function fetchBookmarksForAccount(siteId, account, page) {
   }
   const { json } = await readJsonSafe(res);
   const arr = (json && Array.isArray(json.data) && json.data) || (Array.isArray(json) ? json : []);
-  const out = [];
+  const items = [];
   for (let i = 0; i < arr.length; i++) {
     const it = normalizeSeriesItem(arr[i], site.appHost, "comic");
-    if (it) out.push(it);
+    if (it) items.push(it);
   }
-  return out;
+  const lastPage =
+    (json && json.meta && Number(json.meta.last_page)) ||
+    (json && Number(json.last_page)) ||
+    null;
+  const hasMore = lastPage !== null ? p < lastPage : items.length >= 15;
+  return { items, hasMore, page: p };
 }
 
 async function fetchHistoryForAccount(siteId, account, kind, page) {
   const site = siteOf(siteId);
   const sess = await getAccountSession(account.id);
-  if (!sess) return [];
+  if (!sess) return { items: [], hasMore: false, page: 1 };
   const p = Math.max(1, Number(page) || 1);
   const res = await rawFetch("https://" + site.appHost + "/api/last-chapters?page=" + p, {
     method: "GET",
@@ -930,7 +1017,7 @@ async function fetchHistoryForAccount(siteId, account, kind, page) {
   }
   const { json } = await readJsonSafe(res);
   const arr = (json && Array.isArray(json.data) && json.data) || (Array.isArray(json) ? json : []);
-  const out = [];
+  const items = [];
   for (let i = 0; i < arr.length; i++) {
     const r = arr[i];
     if (!r || typeof r !== "object") continue;
@@ -950,9 +1037,14 @@ async function fetchHistoryForAccount(siteId, account, kind, page) {
       readAt: shortDate(r.read_at || r.updated_at || ""),
     };
     if (slug) indexItem(item);
-    out.push(item);
+    items.push(item);
   }
-  return out;
+  const lastPage =
+    (json && json.meta && Number(json.meta.last_page)) ||
+    (json && Number(json.last_page)) ||
+    null;
+  const hasMore = lastPage !== null ? p < lastPage : items.length >= 15;
+  return { items, hasMore, page: p };
 }
 
 async function postBookmark(siteId, account, seriesId, active, type) {
@@ -1002,7 +1094,7 @@ async function postChapterRead(siteId, account, chapterId, type) {
 function sanitizeAccount(acc) {
   return {
     id: String(acc.id),
-    siteId: String(acc.siteId),
+    siteId: normalizeSiteId(acc.siteId),
     displayName: String(acc.displayName),
     status: String(acc.status),
     lastValidatedAt: acc.lastValidatedAt || null,
@@ -1012,9 +1104,9 @@ function sanitizeAccount(acc) {
 
 export async function proto_mangaAccounts_listAccounts(arg) {
   const accounts = await getAccountsIndex();
-  const filterSite = arg && arg.siteId ? String(arg.siteId) : null;
+  const filterSite = arg && arg.siteId ? normalizeSiteId(String(arg.siteId)) : null;
   return accounts
-    .filter((a) => !filterSite || a.siteId === filterSite)
+    .filter((a) => !filterSite || normalizeSiteId(a.siteId) === filterSite)
     .map(sanitizeAccount);
 }
 
@@ -1023,8 +1115,8 @@ export async function proto_mangaAccounts_getLibrary(arg) {
   const accounts = await getAccountsIndex();
   const acc = accounts.find((a) => a.id === accountId);
   if (!acc) throw makeKinoError("not_found", "Cuenta no encontrada");
-  const items = await fetchBookmarksForAccount(acc.siteId, acc, (arg && arg.page) || 1);
-  return items.map((it) => ({
+  const res = await fetchBookmarksForAccount(acc.siteId, acc, (arg && arg.page) || 1);
+  return res.items.map((it) => ({
     id: Number(it.id) || 0,
     slug: String(it.slug),
     title: String(it.title),
@@ -1039,13 +1131,13 @@ export async function proto_mangaAccounts_getHistory(arg) {
   const accounts = await getAccountsIndex();
   const acc = accounts.find((a) => a.id === accountId);
   if (!acc) throw makeKinoError("not_found", "Cuenta no encontrada");
-  const items = await fetchHistoryForAccount(
+  const res = await fetchHistoryForAccount(
     acc.siteId,
     acc,
     (arg && arg.kind) || "comic",
     (arg && arg.page) || 1
   );
-  return items.map((it) => ({
+  return res.items.map((it) => ({
     chapterId: Number(it.chapterId) || 0,
     seriesId: Number(it.seriesId) || 0,
     seriesSlug: String(it.seriesSlug),
@@ -1090,24 +1182,21 @@ export async function proto_mangaAccounts_setBookmark(arg) {
 }
 
 // ---------------------------------------------------------------------------
-// Estado inicial y carga segura de datos para la pantalla
+// Estado inicial y carga rápida en paralelo
 // ---------------------------------------------------------------------------
 function makeDefaultState(siteId) {
   return {
     tab: "home",
     siteTab: "catalog",
-    activeSiteId: SITES[siteId] ? siteId : DEFAULT_SITE_ID,
+    activeSiteId: normalizeSiteId(siteId),
     route: "tabs",
     catalogType: "comic",
-    catalogPage: 1,
     catalogDir: "asc",
     selectedGenreId: null,
     searchQuery: "",
     selectedSeries: null,
-    chaptersPage: 1,
     chaptersDir: "desc",
     selectedChapter: null,
-    confirmDeleteId: null,
     showAdvanced: false,
     errorText: null,
   };
@@ -1116,22 +1205,18 @@ function makeDefaultState(siteId) {
 function normalizeState(raw, fallbackSiteId) {
   const base = makeDefaultState(fallbackSiteId);
   if (!raw || typeof raw !== "object") return base;
-  const siteId = SITES[raw.activeSiteId] ? raw.activeSiteId : base.activeSiteId;
   return {
     tab: raw.tab === "site" || raw.tab === "settings" ? raw.tab : "home",
     siteTab: raw.siteTab === "bookmarks" || raw.siteTab === "history" ? raw.siteTab : "catalog",
-    activeSiteId: siteId,
+    activeSiteId: normalizeSiteId(raw.activeSiteId || base.activeSiteId),
     route: raw.route === "series" || raw.route === "reader" ? raw.route : "tabs",
     catalogType: normalizeType(raw.catalogType),
-    catalogPage: Math.max(1, Number(raw.catalogPage) || 1),
     catalogDir: raw.catalogDir === "desc" ? "desc" : "asc",
     selectedGenreId: raw.selectedGenreId ? Number(raw.selectedGenreId) : null,
     searchQuery: typeof raw.searchQuery === "string" ? raw.searchQuery.slice(0, 120) : "",
     selectedSeries: raw.selectedSeries && typeof raw.selectedSeries === "object" ? raw.selectedSeries : null,
-    chaptersPage: Math.max(1, Number(raw.chaptersPage) || 1),
     chaptersDir: raw.chaptersDir === "asc" ? "asc" : "desc",
     selectedChapter: raw.selectedChapter && typeof raw.selectedChapter === "object" ? raw.selectedChapter : null,
-    confirmDeleteId: typeof raw.confirmDeleteId === "string" ? raw.confirmDeleteId : null,
     showAdvanced: Boolean(raw.showAdvanced),
     errorText: typeof raw.errorText === "string" ? raw.errorText.slice(0, 200) : null,
   };
@@ -1146,30 +1231,57 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
 
   try {
     if (state.tab === "home" && !runtime.homeLoaded) {
-      runtime.newChapters = await fetchNewChapters(state.activeSiteId, jar);
+      const res = await fetchNewChapters(state.activeSiteId, 1, jar);
+      runtime.newChapters = res.items;
+      runtime.homePage = res.page;
+      runtime.homeHasMore = res.hasMore;
       runtime.homeLoaded = true;
     }
 
     if (state.tab === "site" && state.route === "tabs") {
       if (state.siteTab === "catalog") {
-        if (!runtime.genresLoaded) {
-          runtime.genres = await fetchGenres(state.activeSiteId);
-          runtime.genresLoaded = true;
-        }
         const key = [
           state.activeSiteId,
           state.catalogType,
-          state.catalogPage,
           state.catalogDir,
           state.selectedGenreId || "",
           state.searchQuery,
         ].join("|");
-        if (!runtime.catalogLoaded || runtime.catalogKey !== key) {
+        const needGenres = !runtime.genresLoaded;
+        const needCatalog = !runtime.catalogLoaded || runtime.catalogKey !== key;
+
+        if (needGenres && needCatalog) {
+          const [genres, cat] = await Promise.all([
+            fetchGenres(state.activeSiteId),
+            fetchCatalog(
+              state.activeSiteId,
+              {
+                type: state.catalogType,
+                page: 1,
+                direction: state.catalogDir,
+                genreId: state.selectedGenreId,
+                query: state.searchQuery,
+              },
+              jar
+            ),
+          ]);
+          runtime.genres = genres;
+          runtime.genresLoaded = true;
+          runtime.catalogItems = cat.items;
+          runtime.catalogPage = cat.page;
+          runtime.catalogLastPage = cat.lastPage;
+          runtime.catalogHasMore = cat.hasMore;
+          runtime.catalogKey = key;
+          runtime.catalogLoaded = true;
+        } else if (needGenres) {
+          runtime.genres = await fetchGenres(state.activeSiteId);
+          runtime.genresLoaded = true;
+        } else if (needCatalog) {
           const cat = await fetchCatalog(
             state.activeSiteId,
             {
               type: state.catalogType,
-              page: state.catalogPage,
+              page: 1,
               direction: state.catalogDir,
               genreId: state.selectedGenreId,
               query: state.searchQuery,
@@ -1179,13 +1291,17 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
           runtime.catalogItems = cat.items;
           runtime.catalogPage = cat.page;
           runtime.catalogLastPage = cat.lastPage;
+          runtime.catalogHasMore = cat.hasMore;
           runtime.catalogKey = key;
           runtime.catalogLoaded = true;
         }
       } else if (state.siteTab === "bookmarks") {
         if (activeAccount && activeAccount.status === "connected") {
           if (!runtime.bookmarksLoaded || runtime.bookmarksAccountId !== activeAccount.id) {
-            runtime.bookmarks = await fetchBookmarksForAccount(state.activeSiteId, activeAccount, 1);
+            const res = await fetchBookmarksForAccount(state.activeSiteId, activeAccount, 1);
+            runtime.bookmarks = res.items;
+            runtime.bookmarksPage = res.page;
+            runtime.bookmarksHasMore = res.hasMore;
             runtime.bookmarksAccountId = activeAccount.id;
             runtime.bookmarksLoaded = true;
           }
@@ -1193,7 +1309,10 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
       } else if (state.siteTab === "history") {
         if (activeAccount && activeAccount.status === "connected") {
           if (!runtime.historyLoaded || runtime.historyAccountId !== activeAccount.id) {
-            runtime.history = await fetchHistoryForAccount(state.activeSiteId, activeAccount, "comic", 1);
+            const res = await fetchHistoryForAccount(state.activeSiteId, activeAccount, "comic", 1);
+            runtime.history = res.items;
+            runtime.historyPage = res.page;
+            runtime.historyHasMore = res.hasMore;
             runtime.historyAccountId = activeAccount.id;
             runtime.historyLoaded = true;
           }
@@ -1207,24 +1326,23 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
         ":" +
         cleanSlug(state.selectedSeries.slug) +
         ":" +
-        state.chaptersPage +
-        ":" +
         state.chaptersDir +
         ":" +
         (activeAccount ? activeAccount.id : "guest");
       if (runtime.seriesDetailKey !== detailKey) {
-        const loaded = await fetchSeriesDetailAndChapters(
+        const loaded = await fetchSeriesDetailParallel(
           state.activeSiteId,
           state.selectedSeries,
-          state.chaptersPage,
           state.chaptersDir,
           jar
         );
         runtime.seriesDetail = loaded.detail;
+        runtime.seriesDetailCacheKey = loaded.cacheKey;
         runtime.chapters = loaded.chapters;
         runtime.chaptersPage = loaded.page;
         runtime.chaptersLastPage = loaded.lastPage;
         runtime.chaptersTotal = loaded.total;
+        runtime.chaptersHasMore = loaded.hasMore;
         runtime.seriesStatus = loaded.status;
         runtime.seriesDetailKey = detailKey;
       }
@@ -1246,12 +1364,15 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
       }
     }
   } catch (err) {
-    state.errorText = redactText((err && (err.userMessage || err.message)) || tr(lang, "No se pudo cargar el sitio.", "Could not load site."));
+    state.errorText = redactText(
+      (err && (err.userMessage || err.message)) ||
+        tr(lang, "No se pudo cargar el sitio.", "Could not load site.")
+    );
   }
 }
 
 // ---------------------------------------------------------------------------
-// Construcción de modales (Cambiar sitio / Géneros / Borrar cuenta)
+// Modales y botón universal "Cargar más contenido" / "No hay más que mostrar"
 // ---------------------------------------------------------------------------
 function buildSiteSwitcherDialog(activeSiteId, lang) {
   const buttons = SITE_ORDER.slice(0, 3).map((id) => {
@@ -1268,21 +1389,22 @@ function buildSiteSwitcherDialog(activeSiteId, lang) {
     title: tr(lang, "Cambiar sitio", "Switch site"),
     body: tr(
       lang,
-      "Al cambiar de sitio se limpia el catálogo y la vista actual, pero tus cookies y cuentas quedan intactas.",
-      "Switching sites clears the current catalog and view, while keeping all your cookies and accounts intact."
+      "olympusxyz.com y zonaolympus.unlimitedcalculators.com pertenecen al mismo sitio OlympusScan y comparten cuentas. Al cambiar a otro sitio futuro se limpia el catálogo y la vista actual, conservando tus cookies.",
+      "olympusxyz.com and zonaolympus.unlimitedcalculators.com belong to the same OlympusScan site and share accounts. Switching to another future site clears the current view while keeping your cookies."
     ),
     buttons,
   };
 }
 
 function buildGenresSheet(selectedGenreId, lang) {
-  const items = [];
-  items.push({
-    type: "button",
-    label: tr(lang, "Todos los géneros", "All genres"),
-    variant: selectedGenreId ? "secondary" : "primary",
-    onTap: { event: "pick_genre", arg: "" },
-  });
+  const items = [
+    {
+      type: "button",
+      label: tr(lang, "Todos los géneros", "All genres"),
+      variant: selectedGenreId ? "secondary" : "primary",
+      onTap: { event: "pick_genre", arg: "" },
+    },
+  ];
   const list = runtime.genres.slice(0, 36);
   for (let i = 0; i < list.length; i++) {
     const g = list[i];
@@ -1314,8 +1436,26 @@ function buildDeleteConfirmDialog(account, lang) {
   };
 }
 
+function buildLoadMoreFooter(hasMore, eventName, lang) {
+  if (hasMore) {
+    return {
+      type: "button",
+      label: tr(lang, "Cargar más contenido", "Load more content"),
+      variant: "secondary",
+      onTap: { event: eventName },
+    };
+  }
+  return {
+    type: "button",
+    label: tr(lang, "No hay más que mostrar", "Nothing more to show"),
+    variant: "text",
+    disabled: true,
+    onTap: { event: "noop" },
+  };
+}
+
 // ---------------------------------------------------------------------------
-// Componentes visuales de Kino (compactos, cómodos en celular y TV)
+// Componentes visuales de Kino
 // ---------------------------------------------------------------------------
 function buildSeriesCard(item, lang) {
   const key = indexItem(item);
@@ -1334,11 +1474,7 @@ function buildSeriesCard(item, lang) {
       fallback: { type: "icon", name: "bookmark", style: { color: "primary" } },
     });
   } else {
-    children.push({
-      type: "icon",
-      name: "bookmark",
-      style: { color: "primary" },
-    });
+    children.push({ type: "icon", name: "bookmark", style: { color: "primary" } });
   }
   children.push({
     type: "text",
@@ -1391,7 +1527,6 @@ function buildHomeBody(state, site, activeAccount, lang, isTv) {
   const tvNotice = buildTvNotice(lang, isTv);
   if (tvNotice) nodes.push(tvNotice);
 
-  // Encabezado compacto de estado + cambio rápido de sitio
   nodes.push({
     type: "card",
     variant: "plain",
@@ -1441,13 +1576,7 @@ function buildHomeBody(state, site, activeAccount, lang, isTv) {
   });
 
   if (state.errorText) {
-    nodes.push({
-      type: "banner",
-      role: "warning",
-      title: "",
-      text: state.errorText,
-      dismissible: false,
-    });
+    nodes.push({ type: "banner", role: "warning", title: "", text: state.errorText, dismissible: false });
   }
 
   nodes.push({
@@ -1458,23 +1587,19 @@ function buildHomeBody(state, site, activeAccount, lang, isTv) {
   });
 
   if (runtime.newChapters.length > 0) {
-    const cards = runtime.newChapters.slice(0, isTv ? 12 : 10).map((it) => buildSeriesCard(it, lang));
     nodes.push({
       type: "grid",
       columns: isTv ? 4 : 2,
       style: { gap: 10 },
-      children: cards,
+      children: runtime.newChapters.slice(0, 60).map((it) => buildSeriesCard(it, lang)),
     });
+    nodes.push(buildLoadMoreFooter(runtime.homeHasMore, "load_more_home", lang));
   } else {
     nodes.push({
       type: "emptyState",
       icon: "bookmark",
       title: tr(lang, "Sin novedades cargadas", "No recent chapters loaded"),
-      text: tr(
-        lang,
-        "Toca Actualizar arriba o entra a Explorar catálogo para ver las series.",
-        "Tap Refresh above or open Browse catalog to view series."
-      ),
+      text: tr(lang, "Toca Actualizar o entra a Explorar catálogo.", "Tap Refresh or open Browse catalog."),
     });
   }
 
@@ -1488,7 +1613,6 @@ function buildHomeBody(state, site, activeAccount, lang, isTv) {
 function buildSiteBody(state, site, activeAccount, lang, isTv) {
   const nodes = [];
 
-  // Encabezado del sitio actual con botón cercano para cambiar de sitio
   nodes.push({
     type: "row",
     wrap: false,
@@ -1531,13 +1655,7 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
   });
 
   if (state.errorText) {
-    nodes.push({
-      type: "banner",
-      role: "warning",
-      title: "",
-      text: state.errorText,
-      dismissible: false,
-    });
+    nodes.push({ type: "banner", role: "warning", title: "", text: state.errorText, dismissible: false });
   }
 
   if (state.siteTab === "catalog") {
@@ -1599,46 +1717,15 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
         type: "grid",
         columns: isTv ? 4 : 2,
         style: { gap: 10 },
-        children: runtime.catalogItems.slice(0, isTv ? 20 : 16).map((it) => buildSeriesCard(it, lang)),
+        children: runtime.catalogItems.slice(0, 80).map((it) => buildSeriesCard(it, lang)),
       });
-
-      nodes.push({
-        type: "row",
-        wrap: false,
-        style: { gap: 8 },
-        children: [
-          {
-            type: "button",
-            label: tr(lang, "Anterior", "Previous"),
-            variant: "secondary",
-            disabled: runtime.catalogPage <= 1,
-            onTap: { event: "catalog_prev" },
-          },
-          {
-            type: "text",
-            text: tr(lang, "Pág. ", "Page ") + runtime.catalogPage + " / " + runtime.catalogLastPage,
-            variant: "caption",
-            weight: 1,
-          },
-          {
-            type: "button",
-            label: tr(lang, "Siguiente", "Next"),
-            variant: "secondary",
-            disabled: runtime.catalogPage >= runtime.catalogLastPage,
-            onTap: { event: "catalog_next" },
-          },
-        ],
-      });
+      nodes.push(buildLoadMoreFooter(runtime.catalogHasMore, "load_more_catalog", lang));
     } else {
       nodes.push({
         type: "emptyState",
         icon: "search",
         title: tr(lang, "Sin resultados", "No results"),
-        text: tr(
-          lang,
-          "Prueba otro título, quita el filtro de género o toca Actualizar.",
-          "Try another title, clear the genre filter, or tap Refresh."
-        ),
+        text: tr(lang, "Prueba otro título o quita el filtro de género.", "Try another title or clear the genre filter."),
       });
     }
   } else if (state.siteTab === "bookmarks") {
@@ -1647,15 +1734,11 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
         type: "emptyState",
         icon: "lock",
         title: tr(lang, "Conecta tu cuenta", "Connect your account"),
-        text: tr(
-          lang,
-          "Para ver y abrir tus favoritos en " + site.name + ", inicia sesión en la pestaña Configuración.",
-          "To view and open your bookmarks on " + site.name + ", sign in inside the Settings tab."
-        ),
+        text: tr(lang, "Para ver tus favoritos en " + site.name + ", inicia sesión en Ajustes.", "Sign in inside Settings to view your bookmarks on " + site.name + "."),
       });
       nodes.push({
         type: "button",
-        label: tr(lang, "Ir a Configuración", "Go to Settings"),
+        label: tr(lang, "Ir a Ajustes", "Go to Settings"),
         variant: "primary",
         onTap: { event: "nav_tab", arg: "settings" },
       });
@@ -1664,19 +1747,16 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
         type: "emptyState",
         icon: "bookmark",
         title: tr(lang, "Sin favoritos aún", "No bookmarks yet"),
-        text: tr(
-          lang,
-          "Entra a cualquier serie del catálogo y toca Guardar en favoritos.",
-          "Open any series from the catalog and tap Bookmark."
-        ),
+        text: tr(lang, "Entra a cualquier serie del catálogo y toca Guardar favorito.", "Open any series and tap Bookmark."),
       });
     } else {
       nodes.push({
         type: "grid",
         columns: isTv ? 4 : 2,
         style: { gap: 10 },
-        children: runtime.bookmarks.slice(0, 24).map((it) => buildSeriesCard(it, lang)),
+        children: runtime.bookmarks.slice(0, 80).map((it) => buildSeriesCard(it, lang)),
       });
+      nodes.push(buildLoadMoreFooter(runtime.bookmarksHasMore, "load_more_bookmarks", lang));
     }
   } else {
     if (!activeAccount || activeAccount.status !== "connected") {
@@ -1684,15 +1764,11 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
         type: "emptyState",
         icon: "lock",
         title: tr(lang, "Conecta tu cuenta", "Connect your account"),
-        text: tr(
-          lang,
-          "Inicia sesión en Configuración para ver tu historial de lectura.",
-          "Sign in inside Settings to see your reading history."
-        ),
+        text: tr(lang, "Inicia sesión en Ajustes para ver tu historial.", "Sign in inside Settings to view your history."),
       });
       nodes.push({
         type: "button",
-        label: tr(lang, "Ir a Configuración", "Go to Settings"),
+        label: tr(lang, "Ir a Ajustes", "Go to Settings"),
         variant: "primary",
         onTap: { event: "nav_tab", arg: "settings" },
       });
@@ -1701,14 +1777,10 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
         type: "emptyState",
         icon: "schedule",
         title: tr(lang, "Historial vacío", "No reading history"),
-        text: tr(
-          lang,
-          "Los capítulos que marques como leídos aparecerán aquí.",
-          "Chapters you mark as read will show up here."
-        ),
+        text: tr(lang, "Los capítulos que marques como leídos aparecerán aquí.", "Chapters you mark as read will appear here."),
       });
     } else {
-      for (let i = 0; i < runtime.history.length && i < 30; i++) {
+      for (let i = 0; i < runtime.history.length && i < 60; i++) {
         const h = runtime.history[i];
         const key = indexItem(h);
         nodes.push({
@@ -1745,6 +1817,7 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
           ],
         });
       }
+      nodes.push(buildLoadMoreFooter(runtime.historyHasMore, "load_more_history", lang));
     }
   }
 
@@ -1786,21 +1859,11 @@ function buildSeriesBody(state, activeAccount, lang) {
   }
   headerChildren.push({ type: "text", text: detail.title, variant: "h3", bold: true });
   if (Array.isArray(detail.genres) && detail.genres.length > 0) {
-    headerChildren.push({
-      type: "text",
-      text: detail.genres.join(" · "),
-      variant: "caption",
-    });
+    headerChildren.push({ type: "text", text: detail.genres.join(" · "), variant: "caption" });
   }
   if (detail.summary) {
-    headerChildren.push({
-      type: "text",
-      text: detail.summary,
-      variant: "body",
-      maxLines: 6,
-    });
+    headerChildren.push({ type: "text", text: detail.summary, variant: "body", maxLines: 6 });
   }
-
   headerChildren.push({
     type: "row",
     wrap: true,
@@ -1837,30 +1900,15 @@ function buildSeriesBody(state, activeAccount, lang) {
   if (!activeAccount || activeAccount.status !== "connected") {
     headerChildren.push({
       type: "text",
-      text: tr(
-        lang,
-        "Inicia sesión en Configuración si quieres guardar favoritos o marcar capítulos.",
-        "Sign in inside Settings to bookmark series or mark chapters read."
-      ),
+      text: tr(lang, "Inicia sesión en Ajustes para guardar favoritos o marcar capítulos.", "Sign in inside Settings to bookmark series or mark chapters read."),
       variant: "caption",
     });
   }
 
-  nodes.push({
-    type: "card",
-    variant: "plain",
-    style: { gap: 10 },
-    children: headerChildren,
-  });
+  nodes.push({ type: "card", variant: "plain", style: { gap: 10 }, children: headerChildren });
 
   if (state.errorText) {
-    nodes.push({
-      type: "banner",
-      role: "warning",
-      title: "",
-      text: state.errorText,
-      dismissible: false,
-    });
+    nodes.push({ type: "banner", role: "warning", title: "", text: state.errorText, dismissible: false });
   }
 
   nodes.push({
@@ -1875,10 +1923,10 @@ function buildSeriesBody(state, activeAccount, lang) {
       type: "emptyState",
       icon: "list",
       title: tr(lang, "Sin capítulos disponibles", "No chapters available"),
-      text: tr(lang, "Toca Actualizar o abre el sitio en la ventana web.", "Tap Refresh or open the site in the web window."),
+      text: tr(lang, "Toca Actualizar para reintentar.", "Tap Refresh to retry."),
     });
   } else {
-    for (let i = 0; i < runtime.chapters.length; i++) {
+    for (let i = 0; i < runtime.chapters.length && i < 120; i++) {
       const ch = runtime.chapters[i];
       nodes.push({
         type: "card",
@@ -1900,9 +1948,7 @@ function buildSeriesBody(state, activeAccount, lang) {
                     variant: "body",
                     bold: true,
                   },
-                  ch.publishedAt
-                    ? { type: "text", text: ch.publishedAt, variant: "caption" }
-                    : null,
+                  ch.publishedAt ? { type: "text", text: ch.publishedAt, variant: "caption" } : null,
                 ].filter(Boolean),
               },
               {
@@ -1916,35 +1962,7 @@ function buildSeriesBody(state, activeAccount, lang) {
         ],
       });
     }
-
-    if (runtime.chaptersLastPage > 1) {
-      nodes.push({
-        type: "row",
-        style: { gap: 8 },
-        children: [
-          {
-            type: "button",
-            label: tr(lang, "Anterior", "Previous"),
-            variant: "secondary",
-            disabled: runtime.chaptersPage <= 1,
-            onTap: { event: "chapters_prev" },
-          },
-          {
-            type: "text",
-            text: tr(lang, "Pág. ", "Page ") + runtime.chaptersPage + " / " + runtime.chaptersLastPage,
-            variant: "caption",
-            weight: 1,
-          },
-          {
-            type: "button",
-            label: tr(lang, "Siguiente", "Next"),
-            variant: "secondary",
-            disabled: runtime.chaptersPage >= runtime.chaptersLastPage,
-            onTap: { event: "chapters_next" },
-          },
-        ],
-      });
-    }
+    nodes.push(buildLoadMoreFooter(runtime.chaptersHasMore, "load_more_chapters", lang));
   }
 
   return {
@@ -2005,13 +2023,7 @@ function buildReaderBody(state, lang) {
   });
 
   if (runtime.chapterPagesNotice) {
-    nodes.push({
-      type: "banner",
-      role: "info",
-      title: "",
-      text: runtime.chapterPagesNotice,
-      dismissible: false,
-    });
+    nodes.push({ type: "banner", role: "info", title: "", text: runtime.chapterPagesNotice, dismissible: false });
   }
 
   for (let i = 0; i < runtime.chapterPages.length; i++) {
@@ -2052,19 +2064,13 @@ function buildSettingsBody(state, accounts, prefs, lang, isTv) {
   }
 
   if (state.errorText) {
-    nodes.push({
-      type: "banner",
-      role: "warning",
-      title: "",
-      text: state.errorText,
-      dismissible: false,
-    });
+    nodes.push({ type: "banner", role: "warning", title: "", text: state.errorText, dismissible: false });
   }
 
   for (let i = 0; i < SITE_ORDER.length; i++) {
     const siteId = SITE_ORDER[i];
     const site = SITES[siteId];
-    const siteAccounts = accounts.filter((a) => a.siteId === siteId);
+    const siteAccounts = accounts.filter((a) => normalizeSiteId(a.siteId) === siteId);
     const activeId = prefs.activeAccountBySite[siteId] || (siteAccounts[0] && siteAccounts[0].id);
 
     const cardChildren = [
@@ -2082,14 +2088,8 @@ function buildSettingsBody(state, accounts, prefs, lang, isTv) {
           {
             type: "button",
             label: tr(lang, "Conectar cuenta", "Connect account"),
-            variant: siteId === state.activeSiteId ? "primary" : "secondary",
+            variant: "primary",
             onTap: { event: "connect_account", arg: siteId },
-          },
-          {
-            type: "button",
-            label: tr(lang, "Usar este sitio", "Use this site"),
-            variant: "text",
-            onTap: { event: "switch_site", arg: siteId },
           },
         ],
       },
@@ -2211,7 +2211,7 @@ function buildSettingsBody(state, accounts, prefs, lang, isTv) {
 }
 
 // ---------------------------------------------------------------------------
-// Entrada principal de la pantalla (`screen`)
+// Pantalla principal (`screen`)
 // ---------------------------------------------------------------------------
 export async function screen(ctx) {
   const lang = resolveLang(ctx);
@@ -2269,7 +2269,6 @@ export async function screen(ctx) {
     ];
     body = buildSeriesBody(state, activeAccount, lang);
   } else {
-    // Vistas con Tab Bar
     actions = [
       {
         type: "button",
@@ -2324,7 +2323,7 @@ export async function screen(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Flujo de conexión / verificación con ventana web de Kino
+// Conexión segura con la ventana web real de Kino (visualBrowser)
 // ---------------------------------------------------------------------------
 async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   const site = siteOf(siteId);
@@ -2334,21 +2333,59 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
       error: tr(lang, "La ventana web no está disponible en este aparato.", "Web window is unavailable on this device."),
     };
   }
+  if (kino.visualBrowser.available === false) {
+    return {
+      ok: false,
+      error: tr(
+        lang,
+        "Este aparato no tiene WebView para abrir la ventana web. Usa Opciones avanzadas.",
+        "This device cannot open the web window. Use Advanced options."
+      ),
+    };
+  }
 
-  const startUrl = "https://" + site.authHost + "/login";
-  const result = await kino.visualBrowser.open({
-    url: startUrl,
-    title: site.name,
-    userAgent: "browser",
-    clearCookies: mode !== "verify",
-    collect: {
-      cookies: ["https://" + site.authHost, "https://" + site.appHost],
-      cookiePaths: ["/", "/api"],
-    },
-  });
+  let result;
+  try {
+    // IMPORTANTE: collect.cookies exige NOMBRES de cookie (no URLs) y no existe clearCookies.
+    // olympusxyz.com/login devuelve 404, por eso abrimos https://olympusxyz.com/.
+    result = await kino.visualBrowser.open({
+      url: site.loginUrl,
+      title: site.name,
+      userAgent: "browser",
+      collect: {
+        cookies: OLYMPUS_COOKIE_NAMES,
+        cookiePaths: ["/", "/api"],
+      },
+      timeoutMs: 300000,
+    });
+  } catch (err) {
+    const code = err && err.code;
+    if (code === "unavailable") {
+      return {
+        ok: false,
+        error: tr(lang, "La ventana web no está disponible en este aparato. Usa Opciones avanzadas.", "Web window is unavailable on this device. Use Advanced options."),
+      };
+    }
+    if (code === "busy") {
+      return {
+        ok: false,
+        error: tr(lang, "Ya hay una ventana web abierta.", "A web window is already open."),
+      };
+    }
+    return {
+      ok: false,
+      error: tr(lang, "No se pudo abrir la ventana web. Intenta de nuevo o usa Opciones avanzadas.", "Could not open the web window. Try again or use Advanced options."),
+    };
+  }
 
-  if (!result || result.status === "cancelled") {
+  if (!result || result.status === "closed" || result.status === "cancelled") {
     return { ok: false, error: null };
+  }
+  if (result.status === "timeout") {
+    return {
+      ok: false,
+      error: tr(lang, "Se agotó el tiempo en la ventana web. Intenta de nuevo.", "The web window timed out. Please try again."),
+    };
   }
   if (result.status !== "done") {
     return {
@@ -2359,16 +2396,10 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
 
   const prevSession = existingAccountId ? await getAccountSession(existingAccountId) : null;
   const jar = prevSession && mode === "verify" ? Object.assign({}, prevSession.cookiesByHost) : {};
-  const rawCookies = Array.isArray(result.cookies) ? result.cookies : [];
-  for (let i = 0; i < rawCookies.length; i++) {
-    const c = rawCookies[i];
-    if (!c || !c.name) continue;
-    const domain = String(c.domain || site.authHost).toLowerCase();
-    applyCookiesToJar(jar, domain, [{ name: c.name, value: c.value }]);
-  }
+  applyCollectedCookies(jar, site, result.cookies);
 
   await syncSso(site, jar);
-  const check = await validateSession(siteId, jar);
+  const check = await validateSession(site.id, jar);
 
   const accounts = await getAccountsIndex();
   const now = new Date().toISOString();
@@ -2377,6 +2408,7 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   if (targetId) {
     const idx = accounts.findIndex((a) => a.id === targetId);
     if (idx >= 0) {
+      accounts[idx].siteId = site.id;
       accounts[idx].status = check.status;
       accounts[idx].lastErrorCode = check.errorCode;
       accounts[idx].lastValidatedAt = now;
@@ -2386,7 +2418,7 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
     targetId = safeId("acc");
     accounts.push({
       id: targetId,
-      siteId,
+      siteId: site.id,
       displayName: check.displayName || site.name,
       status: check.status,
       lastValidatedAt: now,
@@ -2398,10 +2430,9 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   await saveAccountSession(targetId, { cookiesByHost: jar, updatedAt: now });
 
   const prefs = await getPrefs();
-  prefs.activeAccountBySite[siteId] = targetId;
+  prefs.activeAccountBySite[site.id] = targetId;
   await savePrefs(prefs);
 
-  // Invalidar listas dependientes de cuenta
   runtime.bookmarksLoaded = false;
   runtime.historyLoaded = false;
   runtime.seriesDetailKey = "";
@@ -2434,14 +2465,16 @@ export async function screenEvent(event, ctx) {
   let toast = null;
   state.errorText = null;
 
-  // Abrir el modal pequeño para cambiar de sitio
+  if (name === "noop") {
+    return { state };
+  }
+
   if (name === "open_site_switcher") {
     return { state, dialog: buildSiteSwitcherDialog(state.activeSiteId, lang) };
   }
 
-  // CAMBIAR DE SITIO: borra TODO lo del sitio anterior excepto las cookies.
   if (name === "switch_site") {
-    const nextSiteId = SITES[argValue] ? argValue : SITES[argObj.siteId] ? argObj.siteId : state.activeSiteId;
+    const nextSiteId = normalizeSiteId(argValue || argObj.siteId || state.activeSiteId);
     clearSiteRuntimeCache(nextSiteId);
     prefs.activeSiteId = nextSiteId;
     await savePrefs(prefs);
@@ -2456,13 +2489,12 @@ export async function screenEvent(event, ctx) {
 
     return {
       state: freshState,
-      toast: tr(lang, "Cambiado a " + siteOf(nextSiteId).name, "Switched to " + siteOf(nextSiteId).name),
+      toast: tr(lang, "Vista actualizada: " + siteOf(nextSiteId).name, "View refreshed: " + siteOf(nextSiteId).name),
     };
   }
 
   if (name === "nav_tab") {
-    const nextTab = argValue === "site" || argValue === "settings" ? argValue : "home";
-    state.tab = nextTab;
+    state.tab = argValue === "site" || argValue === "settings" ? argValue : "home";
     state.route = "tabs";
   } else if (name === "open_bookmarks_tab") {
     state.tab = "site";
@@ -2475,20 +2507,98 @@ export async function screenEvent(event, ctx) {
     if (state.route === "reader") state.route = "series";
     else state.route = "tabs";
   } else if (name === "refresh_current") {
-    if (state.route === "series") runtime.seriesDetailKey = "";
-    else if (state.route === "reader") runtime.chapterPagesKey = "";
-    else if (state.tab === "home") runtime.homeLoaded = false;
-    else if (state.siteTab === "catalog") runtime.catalogLoaded = false;
-    else if (state.siteTab === "bookmarks") runtime.bookmarksLoaded = false;
-    else if (state.siteTab === "history") runtime.historyLoaded = false;
+    if (state.route === "series") {
+      runtime.seriesDetailKey = "";
+      runtime.seriesDetailCacheKey = "";
+    } else if (state.route === "reader") {
+      runtime.chapterPagesKey = "";
+    } else if (state.tab === "home") {
+      runtime.homeLoaded = false;
+    } else if (state.siteTab === "catalog") {
+      runtime.catalogLoaded = false;
+    } else if (state.siteTab === "bookmarks") {
+      runtime.bookmarksLoaded = false;
+    } else if (state.siteTab === "history") {
+      runtime.historyLoaded = false;
+    }
+  } else if (name === "load_more_home") {
+    const accounts = await getAccountsIndex();
+    const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+    const sess = acc ? await getAccountSession(acc.id) : null;
+    const res = await fetchNewChapters(state.activeSiteId, runtime.homePage + 1, sess ? sess.cookiesByHost : null);
+    const merged = dedupeByKey(runtime.newChapters, res.items, (it) => it.type + ":" + it.slug);
+    runtime.homeHasMore = res.hasMore && merged.length > runtime.newChapters.length;
+    runtime.newChapters = merged;
+    runtime.homePage = res.page;
+    return { state };
+  } else if (name === "load_more_catalog") {
+    const accounts = await getAccountsIndex();
+    const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+    const sess = acc ? await getAccountSession(acc.id) : null;
+    const cat = await fetchCatalog(
+      state.activeSiteId,
+      {
+        type: state.catalogType,
+        page: runtime.catalogPage + 1,
+        direction: state.catalogDir,
+        genreId: state.selectedGenreId,
+        query: state.searchQuery,
+      },
+      sess ? sess.cookiesByHost : null
+    );
+    const merged = dedupeByKey(runtime.catalogItems, cat.items, (it) => it.type + ":" + it.slug);
+    runtime.catalogItems = merged;
+    runtime.catalogPage = cat.page;
+    runtime.catalogLastPage = cat.lastPage;
+    runtime.catalogHasMore = cat.hasMore && cat.items.length > 0;
+    return { state };
+  } else if (name === "load_more_bookmarks") {
+    const accounts = await getAccountsIndex();
+    const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+    if (acc && acc.status === "connected") {
+      const res = await fetchBookmarksForAccount(state.activeSiteId, acc, runtime.bookmarksPage + 1);
+      const merged = dedupeByKey(runtime.bookmarks, res.items, (it) => it.type + ":" + it.slug);
+      runtime.bookmarksHasMore = res.hasMore && merged.length > runtime.bookmarks.length;
+      runtime.bookmarks = merged;
+      runtime.bookmarksPage = res.page;
+    }
+    return { state };
+  } else if (name === "load_more_history") {
+    const accounts = await getAccountsIndex();
+    const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+    if (acc && acc.status === "connected") {
+      const res = await fetchHistoryForAccount(state.activeSiteId, acc, "comic", runtime.historyPage + 1);
+      const merged = dedupeByKey(runtime.history, res.items, (it) => it.chapterId + ":" + it.seriesSlug);
+      runtime.historyHasMore = res.hasMore && merged.length > runtime.history.length;
+      runtime.history = merged;
+      runtime.historyPage = res.page;
+    }
+    return { state };
+  } else if (name === "load_more_chapters") {
+    if (state.selectedSeries) {
+      const accounts = await getAccountsIndex();
+      const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+      const sess = acc ? await getAccountSession(acc.id) : null;
+      const chData = await fetchSeriesChaptersPage(
+        state.activeSiteId,
+        state.selectedSeries,
+        runtime.chaptersPage + 1,
+        state.chaptersDir,
+        sess ? sess.cookiesByHost : null
+      );
+      const merged = dedupeByKey(runtime.chapters, chData.chapters, (c) => String(c.id || c.name));
+      runtime.chapters = merged;
+      runtime.chaptersPage = chData.page;
+      runtime.chaptersLastPage = chData.lastPage;
+      runtime.chaptersHasMore = chData.hasMore && chData.chapters.length > 0;
+    }
+    return { state };
   } else if (name === "submit_search") {
     const rawQ = inputs.search_q !== undefined ? String(inputs.search_q) : argValue;
     state.searchQuery = rawQ.trim().slice(0, 120);
-    state.catalogPage = 1;
     runtime.catalogLoaded = false;
   } else if (name === "set_catalog_type") {
     state.catalogType = normalizeType(argValue);
-    state.catalogPage = 1;
     runtime.catalogLoaded = false;
   } else if (name === "open_genres_sheet") {
     if (!runtime.genresLoaded) {
@@ -2498,18 +2608,10 @@ export async function screenEvent(event, ctx) {
     sheet = buildGenresSheet(state.selectedGenreId, lang);
   } else if (name === "pick_genre") {
     state.selectedGenreId = argValue ? Number(argValue) : null;
-    state.catalogPage = 1;
     runtime.catalogLoaded = false;
   } else if (name === "clear_filters") {
     state.searchQuery = "";
     state.selectedGenreId = null;
-    state.catalogPage = 1;
-    runtime.catalogLoaded = false;
-  } else if (name === "catalog_prev") {
-    state.catalogPage = Math.max(1, state.catalogPage - 1);
-    runtime.catalogLoaded = false;
-  } else if (name === "catalog_next") {
-    state.catalogPage = Math.min(runtime.catalogLastPage || 1, state.catalogPage + 1);
     runtime.catalogLoaded = false;
   } else if (name === "open_series") {
     const item = resolveIndexedItem(argValue);
@@ -2521,25 +2623,15 @@ export async function screenEvent(event, ctx) {
         type: normalizeType(item.type),
         coverUrl: item.coverUrl || "",
       };
-      state.chaptersPage = 1;
       state.route = "series";
       runtime.seriesDetailKey = "";
     }
   } else if (name === "toggle_chapters_dir") {
     state.chaptersDir = state.chaptersDir === "desc" ? "asc" : "desc";
-    state.chaptersPage = 1;
-    runtime.seriesDetailKey = "";
-  } else if (name === "chapters_prev") {
-    state.chaptersPage = Math.max(1, state.chaptersPage - 1);
-    runtime.seriesDetailKey = "";
-  } else if (name === "chapters_next") {
-    state.chaptersPage = Math.min(runtime.chaptersLastPage || 1, state.chaptersPage + 1);
     runtime.seriesDetailKey = "";
   } else if (name === "open_chapter") {
     const parts = argValue.split("|");
-    const chId = Number(parts[0]) || 0;
-    const chName = parts[1] || String(chId);
-    state.selectedChapter = { id: chId, name: chName };
+    state.selectedChapter = { id: Number(parts[0]) || 0, name: parts[1] || String(parts[0]) };
     state.route = "reader";
     runtime.chapterPagesKey = "";
   } else if (name === "reader_step") {
@@ -2558,20 +2650,29 @@ export async function screenEvent(event, ctx) {
     const s = state.selectedSeries;
     const ch = state.selectedChapter;
     if (s && ch && kino.visualBrowser && typeof kino.visualBrowser.open === "function") {
-      const chUrl =
-        "https://" +
-        site.appHost +
-        "/series/" +
-        encodeURIComponent(seriesPathSlug(s.type, s.slug)) +
-        "/capitulo/" +
-        encodeURIComponent(String(ch.name || ch.id));
-      await kino.visualBrowser.open({
-        url: chUrl,
-        title: s.title + " · " + ch.name,
-        userAgent: "browser",
-        clearCookies: false,
-      });
+      try {
+        const chUrl =
+          "https://" +
+          site.appHost +
+          "/series/" +
+          encodeURIComponent(seriesPathSlug(s.type, s.slug)) +
+          "/capitulo/" +
+          encodeURIComponent(String(ch.name || ch.id));
+        await kino.visualBrowser.open({
+          url: chUrl,
+          title: String(s.title + " · " + ch.name).slice(0, 60),
+          userAgent: "browser",
+          timeoutMs: 600000,
+        });
+      } catch {
+        state.errorText = tr(
+          lang,
+          "No se pudo abrir la ventana web en este aparato.",
+          "Could not open the web window on this device."
+        );
+      }
     }
+    return { state };
   } else if (name === "toggle_series_bookmark") {
     const accounts = await getAccountsIndex();
     const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
@@ -2592,6 +2693,7 @@ export async function screenEvent(event, ctx) {
         toast = tr(lang, "No se pudo actualizar favoritos.", "Could not update bookmarks.");
       }
     }
+    return { state, toast };
   } else if (name === "toggle_series_like") {
     const accounts = await getAccountsIndex();
     const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
@@ -2606,6 +2708,7 @@ export async function screenEvent(event, ctx) {
         toast = tr(lang, "No se pudo actualizar Me gusta.", "Could not update Like.");
       }
     }
+    return { state, toast };
   } else if (name === "mark_current_chapter_read" || name === "mark_history_read") {
     const accounts = await getAccountsIndex();
     const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
@@ -2629,11 +2732,12 @@ export async function screenEvent(event, ctx) {
         }
       }
     }
+    return { state, toast };
   } else if (name === "connect_account") {
-    const siteId = SITES[argObj.siteId || argValue] ? (argObj.siteId || argValue) : state.activeSiteId;
-    const res = await connectViaVisualBrowser(siteId, null, "connect", lang);
+    const res = await connectViaVisualBrowser(state.activeSiteId, null, "connect", lang);
     if (res.error) state.errorText = res.error;
     else if (res.ok) toast = tr(lang, "Cuenta conectada.", "Account connected.");
+    return { state, toast };
   } else if (name === "verify_account") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
@@ -2643,6 +2747,7 @@ export async function screenEvent(event, ctx) {
       if (res.error) state.errorText = res.error;
       else if (res.ok) toast = tr(lang, "Verificación completada.", "Verification complete.");
     }
+    return { state, toast };
   } else if (name === "relogin_account") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
@@ -2652,14 +2757,14 @@ export async function screenEvent(event, ctx) {
       if (res.error) state.errorText = res.error;
       else if (res.ok) toast = tr(lang, "Sesión renovada.", "Session renewed.");
     }
+    return { state, toast };
   } else if (name === "revalidate_account") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
     const idx = accounts.findIndex((a) => a.id === targetId);
     if (idx >= 0) {
       const sess = await getAccountSession(targetId);
-      const jar = (sess && sess.cookiesByHost) || {};
-      const check = await validateSession(accounts[idx].siteId, jar);
+      const check = await validateSession(accounts[idx].siteId, (sess && sess.cookiesByHost) || {});
       accounts[idx].status = check.status;
       accounts[idx].lastErrorCode = check.errorCode;
       accounts[idx].lastValidatedAt = new Date().toISOString();
@@ -2667,11 +2772,12 @@ export async function screenEvent(event, ctx) {
       await saveAccountsIndex(accounts);
       toast = statusLabel(check.status, lang);
     }
+    return { state, toast };
   } else if (name === "select_account") {
     const parts = argValue.split("|");
-    const siteId = parts[0];
+    const siteId = normalizeSiteId(parts[0]);
     const accId = parts[1];
-    if (SITES[siteId] && accId) {
+    if (accId) {
       prefs.activeAccountBySite[siteId] = accId;
       await savePrefs(prefs);
       runtime.bookmarksLoaded = false;
@@ -2679,6 +2785,7 @@ export async function screenEvent(event, ctx) {
       runtime.seriesDetailKey = "";
       toast = tr(lang, "Cuenta activa actualizada.", "Active account updated.");
     }
+    return { state, toast };
   } else if (name === "ask_delete") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
@@ -2687,14 +2794,15 @@ export async function screenEvent(event, ctx) {
   } else if (name === "do_delete") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
-    const filtered = accounts.filter((a) => a.id !== targetId);
-    await saveAccountsIndex(filtered);
+    await saveAccountsIndex(accounts.filter((a) => a.id !== targetId));
     await removeAccountSession(targetId);
     runtime.bookmarksLoaded = false;
     runtime.historyLoaded = false;
     toast = tr(lang, "Cuenta eliminada.", "Account deleted.");
+    return { state, toast };
   } else if (name === "toggle_advanced") {
     state.showAdvanced = !state.showAdvanced;
+    return { state };
   } else if (name === "save_manual_cookie") {
     const rawCookie = String(inputs.manual_cookie || "").trim();
     const label = String(inputs.manual_label || "").trim().slice(0, 60);
@@ -2713,7 +2821,7 @@ export async function screenEvent(event, ctx) {
       const now = new Date().toISOString();
       accounts.push({
         id,
-        siteId: state.activeSiteId,
+        siteId: site.id,
         displayName: label || check.displayName || site.name,
         status: check.status,
         lastValidatedAt: now,
@@ -2721,13 +2829,14 @@ export async function screenEvent(event, ctx) {
       });
       await saveAccountsIndex(accounts);
       await saveAccountSession(id, { cookiesByHost: jar, updatedAt: now });
-      prefs.activeAccountBySite[state.activeSiteId] = id;
+      prefs.activeAccountBySite[site.id] = id;
       await savePrefs(prefs);
       state.showAdvanced = false;
       toast = check.ok
         ? tr(lang, "Cuenta validada y guardada.", "Account validated and saved.")
         : statusLabel(check.status, lang);
     }
+    return { state, toast };
   }
 
   const accounts = await getAccountsIndex();
