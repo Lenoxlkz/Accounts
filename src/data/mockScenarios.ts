@@ -234,10 +234,10 @@ export const OLYMPUS_ENDPOINTS: EndpointSpec[] = [
     id: 'history',
     method: 'GET',
     host: 'zonaolympus.unlimitedcalculators.com',
-    path: '/api/last-chapters',
-    purpose: 'Historial reciente de lectura de la cuenta activa.',
+    path: '/api/user/comic-chapters · /novel-chapters',
+    purpose: 'Historial real de capítulos leídos de cómics y novelas de la cuenta activa.',
     auth: 'Requerida',
-    liveCheck: 'HTTP 401 sin sesión verificado',
+    liveCheck: 'HTTP 401 sin sesión en ambos hosts verificado',
   },
   {
     id: 'mark_read',
@@ -262,9 +262,9 @@ export const OLYMPUS_ENDPOINTS: EndpointSpec[] = [
     method: 'POST',
     host: 'zonaolympus.unlimitedcalculators.com',
     path: '/api/series/like · /unlike',
-    purpose: 'Activa o quita Me gusta enviando { id, type }.',
+    purpose: 'Activa o quita Me gusta ({ id, type }); Kino sincroniza la pestaña Me gusta por cuenta (el sitio no ofrece GET de lista).',
     auth: 'Requerida',
-    liveCheck: 'Solo desde acción del usuario',
+    liveCheck: 'Verificado en /_nuxt/MSRnpP9a.js',
   },
 ];
 
@@ -376,7 +376,7 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
 export const SDK_VALIDATION_CHECKS = [
   {
     command: 'node sdk/validate.mjs .',
-    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.2, contrastes > 5:1, sin errores ni avisos críticos).',
+    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.3, contrastes > 5:1, sin errores ni avisos críticos).',
     result: 'Aprobado',
   },
   {
@@ -391,7 +391,7 @@ export const SDK_VALIDATION_CHECKS = [
   },
   {
     command: 'node --test ./kino-plugin/test/plugin.test.mjs',
-    summary: '6 de 6 pruebas en verde: screenEvent(event) real, login {data:{name}}, SSO, Novelas/Leer, paginación y TV.',
-    result: '6 / 6',
+    summary: '8 de 8 pruebas en verde: historial real comic/novel-chapters, pestaña Me gusta, screenEvent real, login, SSO, paginación y TV.',
+    result: '8 / 8',
   },
 ];

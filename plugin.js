@@ -1,9 +1,10 @@
-// Cuentas de Manga — Plugin de Kino v0.3.2 (QuickJS ES Module)
+// Cuentas de Manga — Plugin de Kino v0.3.3 (QuickJS ES Module)
 // Sin globals de Node ni navegador: usa únicamente kino.fetch, kino.sleep,
 // kino.storage, kino.cookies, kino.visualBrowser, kino.lang y kino.error.
 
 const STORAGE_INDEX_KEY = "accounts_index_v1";
 const STORAGE_SESSION_PREFIX = "session_v1:";
+const STORAGE_LIKES_PREFIX = "likes_v1:";
 const STORAGE_PREFS_KEY = "prefs_v1";
 const STORAGE_DIAG_KEY = "diag_v1";
 const RATE_LIMIT_MS = 40;
@@ -57,6 +58,11 @@ function createEmptyRuntime(siteId) {
     bookmarksPage: 1,
     bookmarksHasMore: true,
     bookmarks: [],
+    likesLoaded: false,
+    likesAccountId: null,
+    likesPage: 1,
+    likesHasMore: false,
+    likes: [],
     historyLoaded: false,
     historyAccountId: null,
     historyPage: 1,
@@ -238,7 +244,7 @@ function indexItem(item) {
 function resolveIndexedItem(key) {
   if (!key) return null;
   if (runtime.itemIndex[key]) return runtime.itemIndex[key];
-  const all = [].concat(runtime.catalogItems, runtime.newChapters, runtime.bookmarks, runtime.history);
+  const all = [].concat(runtime.catalogItems, runtime.newChapters, runtime.bookmarks, runtime.likes, runtime.history);
   for (let i = 0; i < all.length; i++) {
     const it = all[i];
     if (!it) continue;
@@ -324,6 +330,55 @@ async function removeAccountSession(accountId) {
   } catch {
     // Si no existía, ignorar.
   }
+}
+
+function likesStorageKey(siteId, accountId) {
+  return STORAGE_LIKES_PREFIX + normalizeSiteId(siteId) + ":" + String(accountId || "");
+}
+
+async function getStoredLikes(siteId, accountId) {
+  if (!accountId) return [];
+  const list = await readJsonStorage(likesStorageKey(siteId, accountId), []);
+  return Array.isArray(list) ? list : [];
+}
+
+async function saveStoredLikes(siteId, accountId, list) {
+  if (!accountId) return;
+  await writeJsonStorage(likesStorageKey(siteId, accountId), Array.isArray(list) ? list.slice(0, 200) : []);
+}
+
+async function removeStoredLikes(siteId, accountId) {
+  if (!accountId) return;
+  try {
+    await kino.storage.remove(likesStorageKey(siteId, accountId));
+  } catch {
+    // Si no existía, ignorar.
+  }
+}
+
+async function upsertStoredLike(siteId, accountId, series, active) {
+  if (!accountId || !series || !series.slug) return [];
+  const slug = cleanSlug(series.slug);
+  const type = normalizeType(series.type);
+  const current = await getStoredLikes(siteId, accountId);
+  const filtered = current.filter(
+    (it) => !(cleanSlug(it && it.slug) === slug && normalizeType(it && it.type) === type)
+  );
+  if (active) {
+    filtered.unshift({
+      id: Number(series.id) || 0,
+      slug,
+      title: String(series.title || series.name || slug).slice(0, 120),
+      type,
+      coverUrl: series.coverUrl || "",
+      statusName: series.statusName || "",
+      chapterCount: Number(series.chapterCount) || 0,
+      latestChapter: series.latestChapter || "",
+      likedAt: new Date().toISOString(),
+    });
+  }
+  await saveStoredLikes(siteId, accountId, filtered);
+  return filtered;
 }
 
 async function getDiag() {
@@ -1002,11 +1057,13 @@ async function fetchSeriesDetailParallel(siteId, series, direction, jar) {
   const [chData, stRes, htmlRes] = await Promise.all(tasks);
 
   let status = { bookmarked: false, liked: false };
+  let statusLoaded = false;
   if (stRes && stRes.status === 200) {
     try {
       const { json } = await readJsonSafe(stRes);
       const d = (json && json.data) || json || {};
       status = { bookmarked: Boolean(d.bookmarked), liked: Boolean(d.liked) };
+      statusLoaded = true;
     } catch {
       // Sin bloquear detalle.
     }
@@ -1046,6 +1103,7 @@ async function fetchSeriesDetailParallel(siteId, series, direction, jar) {
     total: chData.total,
     hasMore: chData.hasMore,
     status,
+    statusLoaded,
   };
 }
 
@@ -1149,52 +1207,136 @@ async function fetchBookmarksForAccount(siteId, account, page) {
   return { items, hasMore, page: p };
 }
 
-async function fetchHistoryForAccount(siteId, account, kind, page) {
-  const site = siteOf(siteId);
-  const sess = await getAccountSession(account.id);
-  if (!sess) return { items: [], hasMore: false, page: 1 };
+async function fetchLikesForAccount(siteId, account, page) {
+  if (!account) return { items: [], hasMore: false, page: 1 };
+  const all = await getStoredLikes(siteId, account.id);
+  const perPage = 16;
   const p = Math.max(1, Number(page) || 1);
-  const res = await rawFetch("https://" + site.appHost + "/api/last-chapters?page=" + p, {
+  const start = (p - 1) * perPage;
+  const slice = all.slice(start, start + perPage);
+  for (let i = 0; i < slice.length; i++) {
+    indexItem(slice[i]);
+  }
+  return {
+    items: slice,
+    hasMore: start + perPage < all.length,
+    page: p,
+  };
+}
+
+function normalizeHistoryEntry(r, appHost, kindHint) {
+  if (!r || typeof r !== "object") return null;
+  const type = normalizeType(
+    r.type ||
+      (r.novel_slug || r.novel_name ? "novel" : "") ||
+      (r.series && r.series.type) ||
+      kindHint
+  );
+  const isNovel = type === "novel";
+  const slug = cleanSlug(
+    (isNovel ? r.novel_slug : r.comic_slug) ||
+      r.series_slug ||
+      (r.series && r.series.slug) ||
+      r.slug ||
+      ""
+  );
+  const title = String(
+    (isNovel ? r.novel_name : r.comic_name) ||
+      r.series_name ||
+      (r.series && r.series.name) ||
+      r.title ||
+      slug
+  ).trim();
+  const coverRaw =
+    (isNovel ? r.novel_cover : r.comic_cover) ||
+    r.cover ||
+    (r.series && r.series.cover) ||
+    "";
+  const sortKey = String(r.created_at || r.read_at || r.updated_at || "");
+  const item = {
+    chapterId: Number(r.chapter_id || r.id || 0),
+    seriesId: Number(
+      (isNovel ? r.novel_id : r.comic_id) ||
+        r.series_id ||
+        (r.series && r.series.id) ||
+        0
+    ),
+    slug,
+    seriesSlug: slug,
+    title: title || slug,
+    seriesTitle: title || slug,
+    chapterName: String(r.chapter_name || r.name || ""),
+    type,
+    coverUrl: normalizeCoverUrl(coverRaw, appHost),
+    readAt: shortDate(sortKey),
+    sortKey,
+  };
+  if (slug) indexItem(item);
+  return item;
+}
+
+async function fetchHistoryKindPage(site, sess, kind, page) {
+  const path = kind === "novel" ? "/api/user/novel-chapters" : "/api/user/comic-chapters";
+  const res = await rawFetch("https://" + site.appHost + path + "?page=" + page, {
     method: "GET",
     jar: sess.cookiesByHost,
   });
   if (res.status !== 200) {
     const failure = classifyHttpFailure(res.status, res.headers, await res.text());
-    throw makeKinoError(
-      failure.status === "needs_login" ? "auth_required" : "unavailable",
-      failure.errorCode
-    );
+    return {
+      ok: false,
+      failure,
+      items: [],
+      hasMore: false,
+    };
   }
   const { json } = await readJsonSafe(res);
   const arr = (json && Array.isArray(json.data) && json.data) || (Array.isArray(json) ? json : []);
   const items = [];
   for (let i = 0; i < arr.length; i++) {
-    const r = arr[i];
-    if (!r || typeof r !== "object") continue;
-    const type = normalizeType(r.type || (r.series && r.series.type) || kind);
-    const slug = cleanSlug(r.series_slug || (r.series && r.series.slug) || r.slug || "");
-    const title = String(r.series_name || (r.series && r.series.name) || r.title || slug);
-    const item = {
-      chapterId: Number(r.chapter_id || r.id || 0),
-      seriesId: Number(r.series_id || (r.series && r.series.id) || 0),
-      slug,
-      seriesSlug: slug,
-      title,
-      seriesTitle: title,
-      chapterName: String(r.chapter_name || r.name || ""),
-      type,
-      coverUrl: normalizeCoverUrl(r.cover || (r.series && r.series.cover) || "", site.appHost),
-      readAt: shortDate(r.read_at || r.updated_at || ""),
-    };
-    if (slug) indexItem(item);
-    items.push(item);
+    const it = normalizeHistoryEntry(arr[i], site.appHost, kind);
+    if (it) items.push(it);
   }
   const lastPage =
     (json && json.meta && Number(json.meta.last_page)) ||
     (json && Number(json.last_page)) ||
     null;
-  const hasMore = lastPage !== null ? p < lastPage : items.length >= 15;
-  return { items, hasMore, page: p };
+  const hasMore = lastPage !== null ? page < lastPage : items.length >= 15;
+  return { ok: true, failure: null, items, hasMore };
+}
+
+async function fetchHistoryForAccount(siteId, account, kind, page) {
+  const site = siteOf(siteId);
+  const sess = await getAccountSession(account.id);
+  if (!sess) return { items: [], hasMore: false, page: 1 };
+  const p = Math.max(1, Number(page) || 1);
+  const normKind = kind === "comic" || kind === "novel" ? kind : "all";
+
+  // OlympusScan guarda el historial en /api/user/comic-chapters y /api/user/novel-chapters.
+  const kinds = normKind === "all" ? ["comic", "novel"] : [normKind];
+  const results = await Promise.all(kinds.map((k) => fetchHistoryKindPage(site, sess, k, p)));
+  const succeeded = results.filter((r) => r.ok);
+  if (succeeded.length === 0) {
+    const firstFail = results[0] && results[0].failure;
+    throw makeKinoError(
+      firstFail && firstFail.status === "needs_login" ? "auth_required" : "unavailable",
+      (firstFail && firstFail.errorCode) || "unavailable"
+    );
+  }
+
+  let merged = [];
+  let hasMore = false;
+  for (let i = 0; i < succeeded.length; i++) {
+    merged = merged.concat(succeeded[i].items);
+    if (succeeded[i].hasMore) hasMore = true;
+  }
+  merged = dedupeByKey(
+    [],
+    merged,
+    (it) => it.type + ":" + String(it.chapterId || it.chapterName) + ":" + it.seriesSlug
+  );
+  merged.sort((a, b) => String(b.sortKey || "").localeCompare(String(a.sortKey || "")));
+  return { items: merged, hasMore, page: p };
 }
 
 async function postBookmark(siteId, account, seriesId, active, type) {
@@ -1284,7 +1426,7 @@ export async function proto_mangaAccounts_getHistory(arg) {
   const res = await fetchHistoryForAccount(
     acc.siteId,
     acc,
-    (arg && arg.kind) || "comic",
+    (arg && arg.kind) || "all",
     (arg && arg.page) || 1
   );
   return res.items.map((it) => ({
@@ -1357,7 +1499,10 @@ function normalizeState(raw, fallbackSiteId) {
   if (!raw || typeof raw !== "object") return base;
   return {
     tab: raw.tab === "site" || raw.tab === "settings" ? raw.tab : "home",
-    siteTab: raw.siteTab === "bookmarks" || raw.siteTab === "history" ? raw.siteTab : "catalog",
+    siteTab:
+      raw.siteTab === "bookmarks" || raw.siteTab === "likes" || raw.siteTab === "history"
+        ? raw.siteTab
+        : "catalog",
     activeSiteId: normalizeSiteId(raw.activeSiteId || base.activeSiteId),
     route: raw.route === "series" || raw.route === "reader" ? raw.route : "tabs",
     catalogType: normalizeType(raw.catalogType),
@@ -1456,10 +1601,21 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
             runtime.bookmarksLoaded = true;
           }
         }
+      } else if (state.siteTab === "likes") {
+        if (activeAccount && activeAccount.status === "connected") {
+          if (!runtime.likesLoaded || runtime.likesAccountId !== activeAccount.id) {
+            const res = await fetchLikesForAccount(state.activeSiteId, activeAccount, 1);
+            runtime.likes = res.items;
+            runtime.likesPage = res.page;
+            runtime.likesHasMore = res.hasMore;
+            runtime.likesAccountId = activeAccount.id;
+            runtime.likesLoaded = true;
+          }
+        }
       } else if (state.siteTab === "history") {
         if (activeAccount && activeAccount.status === "connected") {
           if (!runtime.historyLoaded || runtime.historyAccountId !== activeAccount.id) {
-            const res = await fetchHistoryForAccount(state.activeSiteId, activeAccount, "comic", 1);
+            const res = await fetchHistoryForAccount(state.activeSiteId, activeAccount, "all", 1);
             runtime.history = res.items;
             runtime.historyPage = res.page;
             runtime.historyHasMore = res.hasMore;
@@ -1495,6 +1651,10 @@ async function ensureActiveDataLoaded(state, activeAccount, lang) {
         runtime.chaptersHasMore = loaded.hasMore;
         runtime.seriesStatus = loaded.status;
         runtime.seriesDetailKey = detailKey;
+        if (activeAccount && activeAccount.status === "connected" && loaded.statusLoaded) {
+          await upsertStoredLike(state.activeSiteId, activeAccount.id, loaded.detail, loaded.status.liked);
+          runtime.likesLoaded = false;
+        }
       }
     }
 
@@ -1865,6 +2025,7 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
     tabs: [
       { value: "catalog", label: tr(lang, "Catálogo", "Catalog") },
       { value: "bookmarks", label: tr(lang, "Favoritos", "Bookmarks") },
+      { value: "likes", label: tr(lang, "Me gusta", "Likes") },
       { value: "history", label: tr(lang, "Historial", "History") },
     ],
     onChange: "change_site_tab",
@@ -1974,6 +2135,55 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
       });
       nodes.push(buildLoadMoreFooter(runtime.bookmarksHasMore, "load_more_bookmarks", lang));
     }
+  } else if (state.siteTab === "likes") {
+    if (!activeAccount || activeAccount.status !== "connected") {
+      nodes.push({
+        type: "emptyState",
+        icon: "lock",
+        title: tr(lang, "Conecta tu cuenta", "Connect your account"),
+        text: tr(
+          lang,
+          "Inicia sesión en Ajustes para ver tus títulos con Me gusta.",
+          "Sign in inside Settings to view your liked titles."
+        ),
+      });
+      nodes.push({
+        type: "button",
+        label: tr(lang, "Ir a Ajustes", "Go to Settings"),
+        variant: "primary",
+        onTap: { event: "nav_tab", arg: "settings" },
+      });
+    } else {
+      nodes.push({
+        type: "text",
+        text: tr(
+          lang,
+          "OlympusScan no expone una lista remota de Me gusta; Kino guarda aquí por cuenta los títulos que marcas o abres con Me gusta.",
+          "OlympusScan does not expose a remote likes list; Kino keeps here per account the titles you like or open while liked."
+        ),
+        variant: "caption",
+      });
+      if (runtime.likes.length === 0) {
+        nodes.push({
+          type: "emptyState",
+          icon: "heart",
+          title: tr(lang, "Sin Me gusta aún", "No likes yet"),
+          text: tr(
+            lang,
+            "Entra a cualquier serie del catálogo y toca Me gusta para guardarla aquí.",
+            "Open any series from the catalog and tap Like to keep it here."
+          ),
+        });
+      } else {
+        nodes.push({
+          type: "grid",
+          columns: isTv ? 4 : 2,
+          style: { gap: 10 },
+          children: runtime.likes.slice(0, 80).map((it) => buildSeriesCard(it, lang)),
+        });
+        nodes.push(buildLoadMoreFooter(runtime.likesHasMore, "load_more_likes", lang));
+      }
+    }
   } else {
     if (!activeAccount || activeAccount.status !== "connected") {
       nodes.push({
@@ -1999,6 +2209,7 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
       for (let i = 0; i < runtime.history.length && i < 60; i++) {
         const h = runtime.history[i];
         const key = indexItem(h);
+        const typeLabel = h.type === "novel" ? tr(lang, "Novela", "Novel") : tr(lang, "Cómic", "Comic");
         nodes.push({
           type: "card",
           variant: "plain",
@@ -2008,7 +2219,8 @@ function buildSiteBody(state, site, activeAccount, lang, isTv) {
               type: "listTile",
               title: h.seriesTitle,
               subtitle:
-                (h.chapterName ? tr(lang, "Cap. ", "Ch. ") + h.chapterName : "") +
+                typeLabel +
+                (h.chapterName ? " · " + tr(lang, "Cap. ", "Ch. ") + h.chapterName : "") +
                 (h.readAt ? " · " + h.readAt : ""),
               leading: { type: "icon", name: "bookmark", style: { color: "primary" } },
             },
@@ -2766,6 +2978,7 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   await savePrefs(prefs);
 
   runtime.bookmarksLoaded = false;
+  runtime.likesLoaded = false;
   runtime.historyLoaded = false;
   runtime.seriesDetailKey = "";
 
@@ -2841,7 +3054,10 @@ export async function screenEvent(event, ctx) {
     state.siteTab = "bookmarks";
     state.route = "tabs";
   } else if (name === "change_site_tab") {
-    state.siteTab = argValue === "bookmarks" || argValue === "history" ? argValue : "catalog";
+    state.siteTab =
+      argValue === "bookmarks" || argValue === "likes" || argValue === "history"
+        ? argValue
+        : "catalog";
     state.route = "tabs";
   } else if (name === "nav_back") {
     if (state.route === "reader") state.route = "series";
@@ -2858,6 +3074,8 @@ export async function screenEvent(event, ctx) {
       runtime.catalogLoaded = false;
     } else if (state.siteTab === "bookmarks") {
       runtime.bookmarksLoaded = false;
+    } else if (state.siteTab === "likes") {
+      runtime.likesLoaded = false;
     } else if (state.siteTab === "history") {
       runtime.historyLoaded = false;
     }
@@ -2903,12 +3121,27 @@ export async function screenEvent(event, ctx) {
       runtime.bookmarksPage = res.page;
     }
     return { state };
+  } else if (name === "load_more_likes") {
+    const accounts = await getAccountsIndex();
+    const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
+    if (acc && acc.status === "connected") {
+      const res = await fetchLikesForAccount(state.activeSiteId, acc, runtime.likesPage + 1);
+      const merged = dedupeByKey(runtime.likes, res.items, (it) => it.type + ":" + it.slug);
+      runtime.likesHasMore = res.hasMore && merged.length > runtime.likes.length;
+      runtime.likes = merged;
+      runtime.likesPage = res.page;
+    }
+    return { state };
   } else if (name === "load_more_history") {
     const accounts = await getAccountsIndex();
     const acc = getActiveAccount(accounts, prefs, state.activeSiteId);
     if (acc && acc.status === "connected") {
-      const res = await fetchHistoryForAccount(state.activeSiteId, acc, "comic", runtime.historyPage + 1);
-      const merged = dedupeByKey(runtime.history, res.items, (it) => it.chapterId + ":" + it.seriesSlug);
+      const res = await fetchHistoryForAccount(state.activeSiteId, acc, "all", runtime.historyPage + 1);
+      const merged = dedupeByKey(
+        runtime.history,
+        res.items,
+        (it) => it.type + ":" + String(it.chapterId || it.chapterName) + ":" + it.seriesSlug
+      );
       runtime.historyHasMore = res.hasMore && merged.length > runtime.history.length;
       runtime.history = merged;
       runtime.historyPage = res.page;
@@ -3055,7 +3288,14 @@ export async function screenEvent(event, ctx) {
       const next = !runtime.seriesStatus.liked;
       try {
         const ok = await postLike(state.activeSiteId, acc, state.selectedSeries.id, next, state.selectedSeries.type);
-        if (ok) runtime.seriesStatus.liked = next;
+        if (ok) {
+          runtime.seriesStatus.liked = next;
+          await upsertStoredLike(state.activeSiteId, acc.id, runtime.seriesDetail || state.selectedSeries, next);
+          runtime.likesLoaded = false;
+          toast = next
+            ? tr(lang, "Agregado a Me gusta.", "Added to Likes.")
+            : tr(lang, "Quitado de Me gusta.", "Removed from Likes.");
+        }
       } catch {
         toast = tr(lang, "No se pudo actualizar Me gusta.", "Could not update Like.");
       }
@@ -3080,6 +3320,30 @@ export async function screenEvent(event, ctx) {
           runtime.historyLoaded = false;
           const match = runtime.chapters.find((c) => c.id === chId);
           if (match) match.readByAuth = true;
+          const s = runtime.seriesDetail || state.selectedSeries;
+          if (s && s.slug) {
+            const nowIso = new Date().toISOString();
+            const chName = (match && match.name) || (state.selectedChapter && state.selectedChapter.name) || String(chId);
+            runtime.history = dedupeByKey(
+              [
+                {
+                  chapterId: chId,
+                  seriesId: Number(s.id) || 0,
+                  slug: cleanSlug(s.slug),
+                  seriesSlug: cleanSlug(s.slug),
+                  title: String(s.title || s.slug),
+                  seriesTitle: String(s.title || s.slug),
+                  chapterName: String(chName),
+                  type: normalizeType(type),
+                  coverUrl: s.coverUrl || "",
+                  readAt: shortDate(nowIso),
+                  sortKey: nowIso,
+                },
+              ],
+              runtime.history,
+              (it) => it.type + ":" + String(it.chapterId || it.chapterName) + ":" + it.seriesSlug
+            );
+          }
           toast = tr(lang, "Capítulo marcado como leído.", "Chapter marked as read.");
         }
       }
@@ -3133,6 +3397,7 @@ export async function screenEvent(event, ctx) {
       prefs.activeAccountBySite[siteId] = accId;
       await savePrefs(prefs);
       runtime.bookmarksLoaded = false;
+      runtime.likesLoaded = false;
       runtime.historyLoaded = false;
       runtime.seriesDetailKey = "";
       toast = tr(lang, "Cuenta activa actualizada.", "Active account updated.");
@@ -3146,9 +3411,12 @@ export async function screenEvent(event, ctx) {
   } else if (name === "do_delete") {
     const targetId = argObj.accountId || argValue;
     const accounts = await getAccountsIndex();
+    const target = accounts.find((a) => a.id === targetId);
     await saveAccountsIndex(accounts.filter((a) => a.id !== targetId));
     await removeAccountSession(targetId);
+    await removeStoredLikes(target ? target.siteId : state.activeSiteId, targetId);
     runtime.bookmarksLoaded = false;
+    runtime.likesLoaded = false;
     runtime.historyLoaded = false;
     toast = tr(lang, "Cuenta eliminada.", "Account deleted.");
     return { state, toast };

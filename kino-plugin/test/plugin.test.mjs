@@ -306,3 +306,142 @@ test("en inglés responde en en-US y en TV dibuja aviso experimental", async () 
   assert.equal(tree.appBar.title, "Home");
   assert.equal(JSON.stringify(tree).includes("experimental"), true);
 });
+
+test("historial consulta comic-chapters y novel-chapters reales (no last-chapters) y muestra capítulos marcados como leídos", async () => {
+  const seenUrls = [];
+  installKinoMock({
+    visualResult: { status: "done", finalUrl: "https://olympusxyz.com/perfil", cookies: { "nuxt-session": "sess_hist" } },
+    fetchHandler: async (url) => {
+      seenUrls.push(url);
+      if (url.endsWith("/api/user")) return jsonResp(200, { data: { name: "LectorHist" } });
+      if (url.endsWith("/api/sso/code")) return jsonResp(200, { code: null });
+      if (url.includes("/api/user/comic-chapters")) {
+        return jsonResp(200, {
+          data: [
+            {
+              id: 301,
+              name: "42",
+              comic_id: 10,
+              comic_name: "Cómic Leído",
+              comic_slug: "comic-leido",
+              comic_cover: "/img/240/c.webp",
+              created_at: "2026-12-20T10:00:00Z",
+            },
+          ],
+          meta: { current_page: 1, last_page: 1 },
+        });
+      }
+      if (url.includes("/api/user/novel-chapters")) {
+        return jsonResp(200, {
+          data: [
+            {
+              id: 402,
+              name: "12",
+              novel_id: 20,
+              novel_name: "Novela Leída",
+              novel_slug: "novela-leida",
+              novel_cover: "/img/240/n.webp",
+              created_at: "2026-12-21T15:30:00Z",
+            },
+          ],
+          meta: { current_page: 1, last_page: 1 },
+        });
+      }
+      if (url.includes("/api/last-chapters")) {
+        assert.fail("El historial no debe consultar /api/last-chapters");
+      }
+      return jsonResp(200, { data: [] });
+    },
+  });
+
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "g");
+  await plugin.screenEvent({ name: "connect_account", arg: "olympusscan", state: { tab: "settings" }, lang: "es", device: "phone" });
+  const histRes = await plugin.screenEvent({
+    name: "change_site_tab",
+    arg: "history",
+    state: { tab: "site", siteTab: "catalog", activeSiteId: "olympusscan", route: "tabs" },
+    lang: "es",
+    device: "phone",
+  });
+  const tree = await plugin.screen({ lang: "es", device: "phone", state: histRes.state });
+  const serialized = JSON.stringify(tree);
+
+  assert.equal(seenUrls.some((u) => u.includes("/api/user/comic-chapters?page=1")), true);
+  assert.equal(seenUrls.some((u) => u.includes("/api/user/novel-chapters?page=1")), true);
+  assert.equal(seenUrls.some((u) => u.includes("/api/last-chapters")), false);
+  assert.equal(serialized.includes("Novela Leída"), true);
+  assert.equal(serialized.includes("Cómic Leído"), true);
+  // Orden más reciente primero: Novela (2026-12-21) antes que Cómic (2026-12-20)
+  assert.equal(serialized.indexOf("Novela Leída") < serialized.indexOf("Cómic Leído"), true);
+
+  // Protocolo también devuelve ambos tipos por defecto
+  const [acc] = await plugin.proto_mangaAccounts_listAccounts({});
+  const protoHist = await plugin.proto_mangaAccounts_getHistory({ accountId: acc.id, page: 1 });
+  assert.equal(protoHist.length, 2);
+  assert.equal(protoHist[0].type, "novel");
+  assert.equal(protoHist[1].type, "comic");
+});
+
+test("pestaña Me gusta aparece después de Favoritos, sincroniza toggle_series_like y status.liked y se limpia al borrar la cuenta", async () => {
+  let remoteLiked = true;
+  const { store } = installKinoMock({
+    visualResult: { status: "done", finalUrl: "https://olympusxyz.com/perfil", cookies: { "nuxt-session": "sess_like" } },
+    fetchHandler: async (url, opts) => {
+      if (url.endsWith("/api/user")) return jsonResp(200, { data: { name: "LectorLike" } });
+      if (url.endsWith("/api/sso/code")) return jsonResp(200, { code: null });
+      if (url.includes("/api/series/obra-querida/status")) {
+        return jsonResp(200, { data: { bookmarked: false, liked: remoteLiked } });
+      }
+      if (url.includes("/api/series/obra-querida/chapters")) {
+        return jsonResp(200, { data: [{ id: 88, name: "1", published_at: "2026-12-20", read_by_auth: false }], meta: { current_page: 1, last_page: 1, total: 1 } });
+      }
+      if (url.includes("/api/series/like")) {
+        assert.equal(opts.method, "POST");
+        remoteLiked = true;
+        return jsonResp(200, { ok: true });
+      }
+      if (url.includes("/api/series/unlike")) {
+        assert.equal(opts.method, "POST");
+        remoteLiked = false;
+        return jsonResp(200, { ok: true });
+      }
+      if (url.includes("/api/series?")) {
+        return jsonResp(200, { data: { series: { current_page: 1, last_page: 1, data: [{ id: 77, slug: "obra-querida", name: "Obra Querida", type: "comic" }] } } });
+      }
+      return jsonResp(200, { data: [] });
+    },
+  });
+
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "h");
+  await plugin.screenEvent({ name: "connect_account", arg: "olympusscan", state: { tab: "settings" }, lang: "es", device: "phone" });
+  const [acc] = await plugin.proto_mangaAccounts_listAccounts({});
+
+  // Abrir catálogo y verificar orden exacto de subpestañas: Catálogo, Favoritos, Me gusta, Historial
+  const sCat = await plugin.screenEvent({ name: "nav_tab", value: "site", state: {}, lang: "es", device: "phone" });
+  const catTree = await plugin.screen({ lang: "es", device: "phone", state: sCat.state });
+  const tabsNode = catTree.body.children[0].children.find((n) => n.type === "tabs");
+  assert.deepEqual(
+    tabsNode.tabs.map((t) => t.value),
+    ["catalog", "bookmarks", "likes", "history"]
+  );
+  assert.equal(tabsNode.tabs[2].label, "Me gusta");
+
+  // Abrir serie con liked=true -> debe sincronizarse automáticamente en Me gusta
+  const sSeries = await plugin.screenEvent({ name: "open_series", arg: "comic:77", state: sCat.state, lang: "es", device: "phone" });
+  const sLikes1 = await plugin.screenEvent({ name: "change_site_tab", arg: "likes", state: { ...sSeries.state, route: "tabs", tab: "site" }, lang: "es", device: "phone" });
+  const likesTree1 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: sLikes1.state }));
+  assert.equal(likesTree1.includes("Obra Querida"), true);
+  assert.equal(likesTree1.includes("No hay más que mostrar"), true);
+
+  // Quitar Me gusta desde la ficha -> debe desaparecer de Me gusta
+  const sSeries2 = await plugin.screenEvent({ name: "open_series", arg: "comic:77", state: sLikes1.state, lang: "es", device: "phone" });
+  await plugin.screenEvent({ name: "toggle_series_like", state: sSeries2.state, lang: "es", device: "phone" });
+  const sLikes2 = await plugin.screenEvent({ name: "change_site_tab", arg: "likes", state: { ...sSeries2.state, route: "tabs", tab: "site" }, lang: "es", device: "phone" });
+  const likesTree2 = JSON.stringify(await plugin.screen({ lang: "es", device: "phone", state: sLikes2.state }));
+  assert.equal(likesTree2.includes("Sin Me gusta aún"), true);
+
+  // Borrar la cuenta limpia también likes_v1
+  await plugin.screenEvent({ name: "do_delete", arg: acc.id, state: { tab: "settings" }, lang: "es", device: "phone" });
+  assert.equal(store.has("likes_v1:olympusscan:" + acc.id), false);
+});
+

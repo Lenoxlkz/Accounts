@@ -52,7 +52,7 @@ interface SimulatorViewProps {
 }
 
 type SimTab = 'home' | 'site' | 'settings';
-type SiteSubTab = 'catalog' | 'bookmarks' | 'history';
+type SiteSubTab = 'catalog' | 'bookmarks' | 'likes' | 'history';
 type SimSiteId = 'olympusscan';
 
 interface SimSeries {
@@ -189,6 +189,17 @@ export function SimulatorView({
     }
     return primaryAccount.library;
   }, [primaryAccount, bookmarksPage]);
+
+  const visibleLikes = useMemo(() => {
+    if (!primaryAccount) return [];
+    const pool = [...site.catalog, ...CATALOG_PAGE_2];
+    const seen = new Set<number>();
+    return pool.filter((s) => {
+      if (!likedSeries[s.id] || seen.has(s.id)) return false;
+      seen.add(s.id);
+      return true;
+    });
+  }, [primaryAccount, site.catalog, likedSeries]);
 
   const visibleHistory = useMemo(() => {
     if (!primaryAccount) return [];
@@ -552,17 +563,18 @@ export function SimulatorView({
                     </button>
                   </div>
 
-                  <div className="flex border-b border-white/[0.08]">
+                  <div className="flex overflow-x-auto border-b border-white/[0.08]">
                     {([
                       ['catalog', 'Catálogo'],
                       ['bookmarks', 'Favoritos'],
+                      ['likes', 'Me gusta'],
                       ['history', 'Historial'],
                     ] as const).map(([key, label]) => (
                       <button
                         key={key}
                         type="button"
                         onClick={() => setSiteSubTab(key)}
-                        className={`relative px-3.5 py-2 text-xs font-medium ${siteSubTab === key ? 'text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                        className={`relative shrink-0 px-3 py-2 text-xs font-medium ${siteSubTab === key ? 'text-white' : 'text-slate-400 hover:text-slate-200'}`}
                       >
                         {label}
                         {siteSubTab === key && <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[#2563EB]" />}
@@ -667,6 +679,59 @@ export function SimulatorView({
                         />
                       </div>
                     )
+                  ) : siteSubTab === 'likes' ? (
+                    !primaryAccount ? (
+                      <div className="rounded-lg border border-dashed border-white/[0.12] p-6 text-center">
+                        <Lock className="mx-auto h-5 w-5 text-slate-400" aria-hidden="true" />
+                        <p className="mt-2 text-xs font-semibold text-slate-200">Conecta tu cuenta</p>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('settings')}
+                          className="mt-3 rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white"
+                        >
+                          Ir a Ajustes
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <p className="text-[11px] leading-relaxed text-slate-400">
+                          OlympusScan no expone una lista remota de Me gusta; Kino guarda aquí por cuenta los títulos que marcas o abres con Me gusta.
+                        </p>
+                        {visibleLikes.length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-white/[0.12] p-6 text-center">
+                            <Heart className="mx-auto h-5 w-5 text-slate-400" aria-hidden="true" />
+                            <p className="mt-2 text-xs font-semibold text-slate-200">Sin Me gusta aún</p>
+                            <p className="mt-1 text-[11px] text-slate-400">Entra a cualquier serie del catálogo y toca Me gusta.</p>
+                          </div>
+                        ) : (
+                          <>
+                            {visibleLikes.map((s) => (
+                              <div key={s.id} className="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#131720] px-3 py-2.5">
+                                <div>
+                                  <p className="text-xs font-semibold text-white">{s.title}</p>
+                                  <p className="text-[11px] text-slate-400">Me gusta de {primaryAccount.displayName}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setChaptersPage(1);
+                                    setSelectedSeries(s);
+                                  }}
+                                  className="rounded-md bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-100"
+                                >
+                                  Abrir
+                                </button>
+                              </div>
+                            ))}
+                            <LoadMoreButton
+                              hasMore={false}
+                              onLoadMore={() => {}}
+                              locale={locale}
+                            />
+                          </>
+                        )}
+                      </div>
+                    )
                   ) : !primaryAccount ? (
                     <div className="rounded-lg border border-dashed border-white/[0.12] p-6 text-center">
                       <p className="text-xs text-slate-400">Conecta tu cuenta en Ajustes para ver tu historial.</p>
@@ -677,7 +742,7 @@ export function SimulatorView({
                         <div key={h.chapterId} className="flex items-center justify-between rounded-lg border border-white/[0.08] bg-[#131720] px-3 py-2.5">
                           <div>
                             <p className="text-xs font-semibold text-white">{h.seriesTitle}</p>
-                            <p className="text-[11px] text-slate-400">{h.chapterName}</p>
+                            <p className="text-[11px] text-slate-400">{h.type === 'novel' ? 'Novela' : 'Cómic'} · {h.chapterName}</p>
                           </div>
                           <button
                             type="button"
