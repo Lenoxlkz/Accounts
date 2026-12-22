@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2 } from 'lucide-react';
 import { AdapterView } from './components/AdapterView';
 import { DoorView } from './components/DoorView';
 import { FilesView } from './components/FilesView';
@@ -10,7 +9,6 @@ import {
   createInitialWorkbenchState,
   createSampleAccount,
 } from './data/mockScenarios';
-import { downloadPluginZip } from './data/pluginBundle';
 import type {
   AccountStatus,
   AuditEntry,
@@ -62,8 +60,6 @@ function makeAudit(
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('simulator');
   const [state, setState] = useState<WorkbenchState>(() => loadSavedState());
-  const [downloading, setDownloading] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -72,23 +68,6 @@ export default function App() {
       // Ignore storage quota failures in restricted previews.
     }
   }, [state]);
-
-  const showToast = (message: string) => {
-    setToast(message);
-    window.setTimeout(() => {
-      setToast((current) => (current === message ? null : current));
-    }, 3200);
-  };
-
-  const handleDownloadZip = async () => {
-    setDownloading(true);
-    try {
-      await downloadPluginZip();
-      showToast('Paquete kino-plugin-manga-accounts.zip descargado.');
-    } finally {
-      setDownloading(false);
-    }
-  };
 
   const handleAddAccount = (slot: 1 | 2, via: 'browser' | 'manual') => {
     const sample = createSampleAccount(slot);
@@ -282,12 +261,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0B0E14] text-slate-100">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        onDownloadZip={handleDownloadZip}
-        downloading={downloading}
-      />
+      <TopBar activeTab={activeTab} onSelectTab={setActiveTab} />
 
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
         {activeTab === 'simulator' && (
@@ -321,16 +295,6 @@ export default function App() {
 
         {activeTab === 'files' && <FilesView />}
       </main>
-
-      {toast && (
-        <div
-          role="status"
-          className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-emerald-400/25 bg-[#131720] px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-xl"
-        >
-          <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-          <span>{toast}</span>
-        </div>
-      )}
     </div>
   );
 }

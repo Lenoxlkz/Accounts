@@ -45,7 +45,7 @@ function textResp(status, text, headers = {}) {
 
 test("pantalla inicial usa AppBar compacta y no muestra secretos", async () => {
   installKinoMock();
-  const plugin = await import("../plugin.js?t=" + Date.now() + "a");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "a");
   const openRes = await plugin.screenEvent({ name: "open" }, { lang: "es", device: "phone" });
   const tree = await plugin.screen({ lang: "es", device: "phone", state: openRes.state });
   assert.equal(tree.type, "scaffold");
@@ -85,7 +85,7 @@ test("conecta dos cuentas aisladas del mismo sitio sin mezclar cookies ni expone
     },
   });
 
-  const plugin = await import("../plugin.js?t=" + Date.now() + "b");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "b");
 
   globalThis.kino.visualBrowser.open = async () => ({
     status: "done",
@@ -136,7 +136,7 @@ test("separa 401 de Nuxt (needs_login), desafío Cloudflare (needs_verification)
     },
   });
 
-  const plugin = await import("../plugin.js?t=" + Date.now() + "c");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "c");
   await plugin.screenEvent({ name: "connect_account", args: { siteId: "olympusscan" } }, { lang: "es", device: "phone" });
   const [acc] = await plugin.proto_mangaAccounts_listAccounts({});
   assert.equal(acc.status, "connected");
@@ -156,7 +156,7 @@ test("separa 401 de Nuxt (needs_login), desafío Cloudflare (needs_verification)
 
 test("en inglés responde en en-US y en TV dibuja aviso experimental", async () => {
   installKinoMock({ lang: "en-US", device: "tv" });
-  const plugin = await import("../plugin.js?t=" + Date.now() + "d");
+  const plugin = await import("../../plugin.js?t=" + Date.now() + "d");
   const openRes = await plugin.screenEvent({ name: "open" }, { lang: "en-US", device: "tv" });
   const tree = await plugin.screen({ lang: "en-US", device: "tv", state: openRes.state });
   assert.equal(tree.appBar.title, "Manga Accounts");

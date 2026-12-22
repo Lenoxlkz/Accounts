@@ -2,6 +2,16 @@
 
 Plugin de Kino para conectar, aislar y gestionar múltiples cuentas de **OlympusScan** usando la ventana web real de Kino (`kino.visualBrowser`), sin copiar ni pegar cookies manualmente.
 
+## Estructura del repositorio (`main`)
+
+Los archivos del plugin están en la raíz para que Kino pueda instalarlo directamente desde GitHub:
+
+- `kino-plugin.json` — manifiesto de Kino (`apiVersion: 20`, `hosts` mínimos, `visualBrowser: true` y puerta `mangaAccounts`).
+- `plugin.js` — módulo ES compatible con QuickJS.
+- `icon.png` — ícono del plugin (256×256 PNG).
+- `README.md` — esta guía.
+- `kino-plugin/test/plugin.test.mjs` — 4 pruebas fuera de línea.
+
 ## Qué hace
 
 - Abre la ventana real del sitio con un *cookie jar* limpio para iniciar sesión (ideal para tener varias cuentas del mismo sitio).
@@ -19,18 +29,8 @@ Plugin de Kino para conectar, aislar y gestionar múltiples cuentas de **Olympus
 ## Antes de publicar en GitHub
 
 1. Abre `kino-plugin.json` y reemplaza `"tu-usuario"` en `author` y `homepage` por tu usuario real de GitHub.
-2. Verifica que no hayas subido ningún archivo con cookies, correos ni contraseñas personales.
-
-## Cómo subirlo a GitHub (clics exactos)
-
-1. Entra a `github.com` e inicia sesión.
-2. Arriba a la derecha, haz clic en **`+`** → **`New repository`**.
-3. En *Repository name*, escribe `kino-plugin-manga-accounts`.
-4. Selecciona **`Public`** y haz clic en **`Create repository`**.
-5. En la página del repositorio nuevo, haz clic en **`uploading an existing file`**.
-6. Arrastra `kino-plugin.json`, `plugin.js`, `icon.png`, `README.md` y la carpeta `test/` (asegúrate de que `kino-plugin.json` quede en la raíz del repositorio).
-7. Haz clic en **`Commit changes`**.
-8. En la columna derecha del repositorio, junto a *About*, haz clic en el engranaje, agrega el topic `kino-plugin` y guarda.
+2. Envía los cambios a la rama `main` mediante la conexión directa con GitHub.
+3. En la columna derecha del repositorio, junto a *About*, haz clic en el engranaje, agrega el topic `kino-plugin` y guarda.
 
 ## Cómo instalarlo en Kino
 
@@ -48,7 +48,7 @@ Si tienes el kit de `kinotvapp/kino-plugin-archive`:
 node sdk/validate.mjs .
 node sdk/run.mjs . screen
 node sdk/run.mjs . screen --device tv
-node --test test/
+node --test ./kino-plugin/test/plugin.test.mjs
 ```
 
 Con **Kino 1.1.0+** y el **Modo desarrollador de plugins** activo por `adb`:
@@ -62,3 +62,4 @@ node sdk/dev.mjs push --watch
 - La contraseña nunca pasa por el plugin: siempre se escribe en la ventana real de OlympusScan.
 - Las cookies (`nuxt-session`, `cf_clearance`) no se muestran en pantalla, no se escriben en logs y no se entregan a otros plugins.
 - Al borrar una cuenta se eliminan tanto su ficha visible como su sesión privada.
+- El archivo de referencia `.md` en `public/assets/aistudio/` está cifrado con **AES-256-GCM + scrypt** (`*.md.enc`); la clave no se guarda en el repositorio y `.gitignore` bloquea cualquier copia `.md` descifrada localmente.

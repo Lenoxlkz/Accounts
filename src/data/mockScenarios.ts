@@ -321,17 +321,17 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
 
 export const SDK_VALIDATION_CHECKS = [
   {
-    command: 'node sdk/validate.mjs ./kino-plugin',
+    command: 'node sdk/validate.mjs .',
     summary: 'Kino aceptaría este plugin (apiVersion 20, contrastes > 5:1, sin errores ni avisos críticos).',
     result: 'Aprobado',
   },
   {
-    command: 'node sdk/run.mjs ./kino-plugin screen',
+    command: 'node sdk/run.mjs . screen',
     summary: 'AppBar.mergeWithKinoBar aceptado en celular y cero nodos descartados.',
     result: 'Aprobado',
   },
   {
-    command: 'node sdk/run.mjs ./kino-plugin screen --device tv',
+    command: 'node sdk/run.mjs . screen --device tv',
     summary: 'AppBar.mergeWithKinoBar aceptado en TV, aviso experimental presente y cero nodos descartados.',
     result: 'Aprobado',
   },
