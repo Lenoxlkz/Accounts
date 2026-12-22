@@ -1,0 +1,6 @@
+{
+  "name": "Cuentas de Manga — Plugin de Kino",
+  "description": "Plugin real de Kino para conectar y gestionar múltiples cuentas de OlympusScan con ventana web, separación de estados y puerta segura, más simulador interactivo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

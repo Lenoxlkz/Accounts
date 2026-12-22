@@ -1,0 +1,127 @@
+{
+  "id": "manga-accounts",
+  "name": "Cuentas de Manga",
+  "version": "0.1.0",
+  "apiVersion": 20,
+  "entry": "plugin.js",
+  "icon": "icon.png",
+  "description": "Conecta y gestiona varias cuentas de OlympusScan con la ventana web de Kino, sin copiar cookies a mano.",
+  "author": "tu-usuario",
+  "homepage": "https://github.com/tu-usuario/kino-plugin-manga-accounts",
+  "hosts": [
+    "olympusxyz.com",
+    "zonaolympus.unlimitedcalculators.com",
+    "challenges.cloudflare.com",
+    "media.ikigaimangas.cloud"
+  ],
+  "capabilities": [
+    "screen",
+    "storageLarge"
+  ],
+  "visualBrowser": true,
+  "screen": {
+    "label": "Cuentas de Manga",
+    "labelEn": "Manga Accounts",
+    "icon": "person",
+    "opensFrom": [
+      "menu",
+      "settings"
+    ],
+    "settingsButton": {
+      "label": "Gestionar cuentas",
+      "labelEn": "Manage accounts"
+    }
+  },
+  "enhancements": {
+    "42": {
+      "devices": [
+        "phone",
+        "tv",
+        "desktop"
+      ]
+    }
+  },
+  "color": "#2563EB",
+  "theme": {
+    "accent": "#2563EB",
+    "onAccent": "#FFFFFF",
+    "background": "#0B0E14",
+    "surface": "#131720"
+  },
+  "provides": {
+    "mangaAccounts": {
+      "summary": "Connected manga accounts, bookmarks, history and chapter progress without exposing cookies",
+      "calls": {
+        "listAccounts": {
+          "in": {
+            "siteId": "string?"
+          },
+          "out": "Account[]"
+        },
+        "getLibrary": {
+          "in": {
+            "accountId": "string",
+            "page": "number?"
+          },
+          "out": "LibraryItem[]"
+        },
+        "getHistory": {
+          "in": {
+            "accountId": "string",
+            "kind": "string?",
+            "page": "number?"
+          },
+          "out": "HistoryItem[]"
+        },
+        "markChapterRead": {
+          "in": {
+            "accountId": "string",
+            "chapterId": "number",
+            "type": "string?"
+          },
+          "out": "ActionResult"
+        },
+        "setBookmark": {
+          "in": {
+            "accountId": "string",
+            "seriesId": "number",
+            "active": "boolean",
+            "type": "string?"
+          },
+          "out": "ActionResult"
+        }
+      },
+      "types": {
+        "Account": {
+          "id": "string",
+          "siteId": "string",
+          "displayName": "string",
+          "status": "string",
+          "lastValidatedAt": "string?",
+          "lastErrorCode": "string?"
+        },
+        "LibraryItem": {
+          "id": "number",
+          "slug": "string",
+          "title": "string",
+          "type": "string",
+          "coverUrl": "string?",
+          "updatedAt": "string?"
+        },
+        "HistoryItem": {
+          "chapterId": "number",
+          "seriesId": "number",
+          "seriesSlug": "string",
+          "seriesTitle": "string",
+          "chapterName": "string",
+          "type": "string",
+          "readAt": "string?"
+        },
+        "ActionResult": {
+          "ok": "boolean",
+          "message": "string"
+        }
+      }
+    }
+  }
+}
