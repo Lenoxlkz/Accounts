@@ -1,7 +1,7 @@
 {
   "id": "manga-accounts",
   "name": "Cuentas de Manga",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "apiVersion": 20,
   "entry": "plugin.js",
   "icon": "icon.png",

@@ -1,14 +1,17 @@
-// Cuentas de Manga — Plugin de Kino v0.3.0 (QuickJS ES Module)
+// Cuentas de Manga — Plugin de Kino v0.3.1 (QuickJS ES Module)
 // Sin globals de Node ni navegador: usa únicamente kino.fetch, kino.sleep,
-// kino.storage, kino.visualBrowser, kino.lang y kino.error.
+// kino.storage, kino.cookies, kino.visualBrowser, kino.lang y kino.error.
 
 const STORAGE_INDEX_KEY = "accounts_index_v1";
 const STORAGE_SESSION_PREFIX = "session_v1:";
 const STORAGE_PREFS_KEY = "prefs_v1";
+const STORAGE_DIAG_KEY = "diag_v1";
 const RATE_LIMIT_MS = 40;
 const MAX_GET_RETRIES = 1;
 const DEFAULT_SITE_ID = "olympusscan";
 const OLYMPUS_COOKIE_NAMES = ["nuxt-session", "cf_clearance", "__cf_bm"];
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
 
 // Registro único de sitios: olympusxyz.com (login/perfil) y
 // zonaolympus.unlimitedcalculators.com (catálogo/API) pertenecen al MISMO sitio.
@@ -323,6 +326,28 @@ async function removeAccountSession(accountId) {
   }
 }
 
+async function getDiag() {
+  return readJsonStorage(STORAGE_DIAG_KEY, null);
+}
+
+async function saveDiag(diag) {
+  if (!diag || typeof diag !== "object") return;
+  // Solo datos no secretos: estados, nombres de cookie y host. Nunca valores.
+  const safe = {
+    at: String(diag.at || new Date().toISOString()),
+    windowStatus: String(diag.windowStatus || "—").slice(0, 40),
+    cookieNames: Array.isArray(diag.cookieNames)
+      ? diag.cookieNames.map((n) => String(n).slice(0, 64)).slice(0, 12)
+      : [],
+    finalHost: String(diag.finalHost || "—").slice(0, 80),
+    authStatus: String(diag.authStatus || "—").slice(0, 60),
+    appStatus: String(diag.appStatus || "—").slice(0, 60),
+    sso: String(diag.sso || "—").slice(0, 40),
+    note: redactText(String(diag.note || "")).slice(0, 160),
+  };
+  await writeJsonStorage(STORAGE_DIAG_KEY, safe);
+}
+
 function getActiveAccount(accounts, prefs, siteId) {
   const norm = normalizeSiteId(siteId);
   const siteAccounts = accounts.filter((a) => normalizeSiteId(a.siteId) === norm);
@@ -462,17 +487,21 @@ async function rawFetch(url, options) {
   const host = hostOfUrl(url);
   const headers = Object.assign(
     {
-      accept: opts.accept || "application/json",
-      "accept-language": "es-CO,es;q=0.9,en-US;q=0.7",
+      Accept: opts.accept || "application/json",
+      "Accept-Language": "es-CO,es;q=0.9,en-US;q=0.7",
+      "User-Agent": BROWSER_USER_AGENT,
     },
     opts.headers || {}
   );
-  if (opts.jar) {
+  // IMPORTANTE: Kino sobrepone sendHeaders.Cookie cuando cookies !== false.
+  // Para cuentas aisladas enviamos `cookies: false` y `Cookie` en mayúscula.
+  const useJarCookies = opts.cookies === true;
+  if (opts.jar && !useJarCookies) {
     const cookieStr = buildCookieHeader(opts.jar, host);
-    if (cookieStr) headers.cookie = cookieStr;
+    if (cookieStr) headers.Cookie = cookieStr;
   }
-  if (opts.body && !headers["content-type"]) {
-    headers["content-type"] = "application/json";
+  if (opts.body && !headers["content-type"] && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
   }
 
   const maxAttempts = method === "GET" ? MAX_GET_RETRIES + 1 : 1;
@@ -480,12 +509,14 @@ async function rawFetch(url, options) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await waitRateLimit();
     try {
-      const res = await kino.fetch(url, {
+      const fetchOpts = {
         method,
         headers,
         body: opts.body,
-        redirect: opts.redirect,
-      });
+        cookies: useJarCookies,
+      };
+      if (opts.redirect) fetchOpts.redirect = opts.redirect;
+      const res = await kino.fetch(url, fetchOpts);
       const setCookie = readHeader(res.headers, "set-cookie");
       if (opts.jar && setCookie) {
         const parsed = parseSetCookieHeader(setCookie);
@@ -552,22 +583,56 @@ function siteOf(siteId) {
   return SITES[normalizeSiteId(siteId)];
 }
 
+function parseUserPayload(json) {
+  const user = json && (json.data || json.user || json);
+  const hasId = user && user.id !== null && user.id !== undefined && user.id !== "";
+  if (!user || user.guest === true || !hasId) return null;
+  return {
+    remoteUserId: String(user.id),
+    displayName: String(user.username || user.name || user.display_name || "Usuario " + user.id).slice(0, 60),
+  };
+}
+
+function safeClearKinoCookies() {
+  try {
+    if (typeof kino !== "undefined" && kino.cookies && typeof kino.cookies.clear === "function") {
+      kino.cookies.clear();
+    }
+  } catch {
+    // No bloquear.
+  }
+}
+
+function harvestKinoCookies(url, jar, targetHost) {
+  const found = [];
+  try {
+    if (typeof kino !== "undefined" && kino.cookies && typeof kino.cookies.get === "function") {
+      for (let i = 0; i < OLYMPUS_COOKIE_NAMES.length; i++) {
+        const name = OLYMPUS_COOKIE_NAMES[i];
+        const val = kino.cookies.get(url, name);
+        if (val) found.push({ name, value: String(val) });
+      }
+    }
+  } catch {
+    // No bloquear.
+  }
+  if (found.length > 0) applyCookiesToJar(jar, targetHost, found);
+  return found.length;
+}
+
 async function syncSso(site, jar) {
-  if (!site || site.authHost === site.appHost) return;
+  if (!site || site.authHost === site.appHost) return "skipped";
   try {
     const codeRes = await rawFetch("https://" + site.authHost + "/api/sso/code", {
       method: "POST",
       jar,
-      headers: { origin: "https://" + site.authHost, referer: "https://" + site.authHost + "/" },
+      cookies: false,
+      headers: { Origin: "https://" + site.authHost, Referer: "https://" + site.authHost + "/" },
     });
     const codeData = await readJsonSafe(codeRes);
     const code = codeData.json && (codeData.json.code || (codeData.json.data && codeData.json.data.code));
     if (!code) {
-      const authCookies = jar[site.authHost] || {};
-      if (Object.keys(authCookies).length > 0 && !jar[site.appHost]) {
-        jar[site.appHost] = Object.assign({}, authCookies);
-      }
-      return;
+      return "http_" + codeRes.status + "_no_code";
     }
     const consumeUrl =
       "https://" +
@@ -576,44 +641,99 @@ async function syncSso(site, jar) {
       encodeURIComponent(String(code)) +
       "&to=" +
       encodeURIComponent("/");
-    await rawFetch(consumeUrl, { method: "GET", jar, accept: "text/html,application/json" });
-    if (!jar[site.appHost] || Object.keys(jar[site.appHost]).length === 0) {
-      const authCookies = jar[site.authHost] || {};
-      if (Object.keys(authCookies).length > 0) {
-        jar[site.appHost] = Object.assign({}, authCookies);
-      }
-    }
+    // En Kino real `res.headers` omite `set-cookie`, así que solo durante
+    // sso/consume habilitamos el jar temporal y enseguida lo cosechamos y limpiamos.
+    safeClearKinoCookies();
+    const consumeRes = await rawFetch(consumeUrl, {
+      method: "GET",
+      jar,
+      cookies: true,
+      accept: "text/html,application/json",
+    });
+    const harvested = harvestKinoCookies("https://" + site.appHost + "/", jar, site.appHost);
+    safeClearKinoCookies();
+    return harvested > 0 ? "ok_captured" : "http_" + consumeRes.status;
   } catch {
-    const authCookies = (jar && jar[site.authHost]) || {};
-    if (Object.keys(authCookies).length > 0 && jar && !jar[site.appHost]) {
-      jar[site.appHost] = Object.assign({}, authCookies);
-    }
+    safeClearKinoCookies();
+    return "error";
   }
 }
 
-async function validateSession(siteId, jar) {
-  const site = siteOf(siteId);
+async function probeUserHost(host, jar) {
   try {
-    const res = await rawFetch("https://" + site.authHost + "/api/user", {
+    const res = await rawFetch("https://" + host + "/api/user", {
       method: "GET",
       jar,
+      cookies: false,
       accept: "application/json",
     });
     const { text, json } = await readJsonSafe(res);
     if (res.status !== 200) {
       const failure = classifyHttpFailure(res.status, res.headers, text);
-      return { ok: false, status: failure.status, errorCode: failure.errorCode, displayName: null };
+      return {
+        ok: false,
+        status: failure.status,
+        errorCode: failure.errorCode,
+        displayName: null,
+        remoteUserId: null,
+        httpLabel: "HTTP " + res.status + " (" + failure.errorCode + ")",
+      };
     }
-    const user = json && (json.data || json.user || json);
-    const hasId = user && user.id !== null && user.id !== undefined && user.id !== "";
-    if (!user || user.guest === true || !hasId) {
-      return { ok: false, status: "needs_login", errorCode: "guest_session", displayName: null };
+    const parsed = parseUserPayload(json);
+    if (!parsed) {
+      return {
+        ok: false,
+        status: "needs_login",
+        errorCode: "guest_session",
+        displayName: null,
+        remoteUserId: null,
+        httpLabel: "HTTP 200 (invitado)",
+      };
     }
-    const name = String(user.username || user.name || user.display_name || "Usuario " + user.id).slice(0, 60);
-    return { ok: true, status: "connected", errorCode: null, displayName: name };
+    return {
+      ok: true,
+      status: "connected",
+      errorCode: null,
+      displayName: parsed.displayName,
+      remoteUserId: parsed.remoteUserId,
+      httpLabel: "HTTP 200 (ok)",
+    };
   } catch {
-    return { ok: false, status: "site_error", errorCode: "network_error", displayName: null };
+    return {
+      ok: false,
+      status: "site_error",
+      errorCode: "network_error",
+      displayName: null,
+      remoteUserId: null,
+      httpLabel: "network_error",
+    };
   }
+}
+
+async function validateSession(siteId, jar) {
+  const site = siteOf(siteId);
+  const authCheck = await probeUserHost(site.authHost, jar);
+  if (authCheck.ok) {
+    return Object.assign({}, authCheck, {
+      authStatus: authCheck.httpLabel,
+      appStatus: "pending",
+    });
+  }
+  // Fallback: si el usuario quedó autenticado en zonaolympus, probar allí también.
+  const appCheck =
+    site.appHost !== site.authHost
+      ? await probeUserHost(site.appHost, jar)
+      : authCheck;
+  if (appCheck.ok) {
+    return Object.assign({}, appCheck, {
+      authStatus: authCheck.httpLabel,
+      appStatus: appCheck.httpLabel,
+    });
+  }
+  return Object.assign({}, authCheck, {
+    authStatus: authCheck.httpLabel,
+    appStatus: appCheck.httpLabel,
+  });
 }
 
 function normalizeSeriesItem(raw, appHost, fallbackType) {
@@ -1436,6 +1556,72 @@ function buildDeleteConfirmDialog(account, lang) {
   };
 }
 
+function buildChapterOpenDialog(series, chapter, activeAccount, lang) {
+  const chTitle = tr(lang, "Capítulo ", "Chapter ") + String(chapter.name || chapter.id);
+  const buttons = [
+    {
+      label: tr(lang, "Cancelar", "Cancel"),
+      variant: "text",
+      event: "noop",
+    },
+  ];
+  if (activeAccount && activeAccount.status === "connected" && Number(chapter.id) > 0) {
+    buttons.push({
+      label: tr(lang, "Marcar leído", "Mark read"),
+      variant: "secondary",
+      event: "mark_history_read",
+      arg: String(chapter.id) + "|" + normalizeType(series ? series.type : "comic"),
+    });
+  }
+  buttons.push({
+    label: tr(lang, "Abrir ventana web", "Open web window"),
+    variant: "primary",
+    event: "open_chapter_browser",
+    arg: String(chapter.id) + "|" + String(chapter.name || chapter.id),
+  });
+  return {
+    title: chTitle,
+    body: tr(
+      lang,
+      "OlympusScan carga las páginas en su lector web. ¿Quieres abrir este capítulo en la ventana web?",
+      "OlympusScan loads pages in its web reader. Do you want to open this chapter in the web window?"
+    ),
+    buttons,
+  };
+}
+
+function buildDiagDialog(diag, lang) {
+  if (!diag) {
+    return {
+      title: tr(lang, "Diagnóstico de sesión", "Session diagnostics"),
+      body: tr(
+        lang,
+        "Aún no hay intentos registrados. Toca Conectar cuenta para ver los detalles sin exponer cookies.",
+        "No attempts recorded yet. Tap Connect account to see details without exposing cookies."
+      ),
+      buttons: [{ label: tr(lang, "Cerrar", "Close"), variant: "primary", event: "noop" }],
+    };
+  }
+  const cookieText = diag.cookieNames && diag.cookieNames.length > 0
+    ? diag.cookieNames.join(", ")
+    : tr(lang, "ninguna", "none");
+  const lines = [
+    tr(lang, "Ventana web: ", "Web window: ") + diag.windowStatus,
+    tr(lang, "Host final: ", "Final host: ") + diag.finalHost,
+    tr(lang, "Cookies recibidas: ", "Cookies received: ") + cookieText,
+    "olympusxyz.com/api/user: " + diag.authStatus,
+    "zonaolympus/api/user: " + diag.appStatus,
+    "SSO: " + diag.sso,
+  ];
+  if (diag.note) lines.push(diag.note);
+  lines.push(tr(lang, "Hora: ", "Time: ") + diag.at);
+  return {
+    title: tr(lang, "Diagnóstico (sin secretos)", "Diagnostics (no secrets)"),
+    body: lines.join("\n"),
+    buttons: [{ label: tr(lang, "Cerrar", "Close"), variant: "primary", event: "noop" }],
+  };
+}
+
 function buildLoadMoreFooter(hasMore, eventName, lang) {
   if (hasMore) {
     return {
@@ -2135,9 +2321,14 @@ function buildSettingsBody(state, accounts, prefs, lang, isTv) {
         onTap: { event: "ask_delete", arg: acc.id },
       });
 
+      const shownName =
+        acc.displayName && acc.displayName !== site.name
+          ? acc.displayName
+          : tr(lang, "Cuenta " + (j + 1), "Account " + (j + 1));
+
       cardChildren.push({
         type: "listTile",
-        title: acc.displayName + (isCurrent ? " ✓" : ""),
+        title: shownName + (isCurrent ? " ✓" : ""),
         subtitle: statusLabel(acc.status, lang),
         leading: { type: "icon", name: "person" },
       });
@@ -2159,10 +2350,23 @@ function buildSettingsBody(state, accounts, prefs, lang, isTv) {
   }
 
   nodes.push({
-    type: "button",
-    label: tr(lang, "Opciones avanzadas (respaldo manual)", "Advanced options (manual fallback)"),
-    variant: "text",
-    onTap: { event: "toggle_advanced" },
+    type: "row",
+    wrap: true,
+    style: { gap: 8 },
+    children: [
+      {
+        type: "button",
+        label: tr(lang, "Opciones avanzadas (respaldo manual)", "Advanced options (manual fallback)"),
+        variant: "text",
+        onTap: { event: "toggle_advanced" },
+      },
+      {
+        type: "button",
+        label: tr(lang, "Diagnóstico", "Diagnostics"),
+        variant: "text",
+        onTap: { event: "open_diag" },
+      },
+    ],
   });
 
   if (state.showAdvanced) {
@@ -2327,13 +2531,16 @@ export async function screen(ctx) {
 // ---------------------------------------------------------------------------
 async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   const site = siteOf(siteId);
+  const now = new Date().toISOString();
   if (!kino.visualBrowser || typeof kino.visualBrowser.open !== "function") {
+    await saveDiag({ at: now, windowStatus: "unavailable", cookieNames: [], finalHost: "—", authStatus: "skipped", appStatus: "skipped", sso: "skipped" });
     return {
       ok: false,
       error: tr(lang, "La ventana web no está disponible en este aparato.", "Web window is unavailable on this device."),
     };
   }
   if (kino.visualBrowser.available === false) {
+    await saveDiag({ at: now, windowStatus: "unavailable_webview", cookieNames: [], finalHost: "—", authStatus: "skipped", appStatus: "skipped", sso: "skipped" });
     return {
       ok: false,
       error: tr(
@@ -2346,8 +2553,8 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
 
   let result;
   try {
-    // IMPORTANTE: collect.cookies exige NOMBRES de cookie (no URLs) y no existe clearCookies.
-    // olympusxyz.com/login devuelve 404, por eso abrimos https://olympusxyz.com/.
+    // IMPORTANTE: NO usar doneWhen:{cookies:["nuxt-session"]} porque olympusxyz.com
+    // emite nuxt-session incluso antes de iniciar sesión (cerraría la ventana al instante).
     result = await kino.visualBrowser.open({
       url: site.loginUrl,
       title: site.name,
@@ -2355,11 +2562,13 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
       collect: {
         cookies: OLYMPUS_COOKIE_NAMES,
         cookiePaths: ["/", "/api"],
+        finalUrl: true,
       },
       timeoutMs: 300000,
     });
   } catch (err) {
-    const code = err && err.code;
+    const code = (err && err.code) || "open_error";
+    await saveDiag({ at: now, windowStatus: code, cookieNames: [], finalHost: "—", authStatus: "skipped", appStatus: "skipped", sso: "skipped" });
     if (code === "unavailable") {
       return {
         ok: false,
@@ -2378,19 +2587,68 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
     };
   }
 
+  const finalHost = result && result.finalUrl ? hostOfUrl(result.finalUrl) || "—" : "—";
+
   if (!result || result.status === "closed" || result.status === "cancelled") {
-    return { ok: false, error: null };
+    await saveDiag({
+      at: now,
+      windowStatus: (result && result.status) || "closed",
+      cookieNames: [],
+      finalHost,
+      authStatus: "skipped",
+      appStatus: "skipped",
+      sso: "skipped",
+      note: tr(lang, "Para guardar cookies debes tocar Listo en la barra superior.", "Tap Done in the top bar to save cookies."),
+    });
+    return {
+      ok: false,
+      error: tr(
+        lang,
+        "Ventana cerrada sin confirmar. Inicia sesión y toca Listo en la barra superior para guardar tu cuenta.",
+        "Window closed before confirming. Sign in and tap Done in the top bar to save your account."
+      ),
+    };
   }
   if (result.status === "timeout") {
+    await saveDiag({ at: now, windowStatus: "timeout", cookieNames: [], finalHost, authStatus: "skipped", appStatus: "skipped", sso: "skipped" });
     return {
       ok: false,
       error: tr(lang, "Se agotó el tiempo en la ventana web. Intenta de nuevo.", "The web window timed out. Please try again."),
     };
   }
   if (result.status !== "done") {
+    await saveDiag({ at: now, windowStatus: String(result.status), cookieNames: [], finalHost, authStatus: "skipped", appStatus: "skipped", sso: "skipped" });
     return {
       ok: false,
       error: tr(lang, "No se completó el inicio de sesión.", "Sign in was not completed."),
+    };
+  }
+
+  const cookieNames =
+    result.cookies && typeof result.cookies === "object" && !Array.isArray(result.cookies)
+      ? Object.keys(result.cookies).filter((k) => Boolean(result.cookies[k]))
+      : Array.isArray(result.cookies)
+        ? result.cookies.map((c) => c && c.name).filter(Boolean)
+        : [];
+
+  if (cookieNames.length === 0) {
+    await saveDiag({
+      at: now,
+      windowStatus: "done",
+      cookieNames: [],
+      finalHost,
+      authStatus: "skipped",
+      appStatus: "skipped",
+      sso: "skipped",
+      note: tr(lang, "Kino no recibió cookies de sesión de la ventana.", "Kino did not receive session cookies from the window."),
+    });
+    return {
+      ok: false,
+      error: tr(
+        lang,
+        "No se recibieron cookies de sesión al cerrar. Toca Diagnóstico para ver el detalle o usa Opciones avanzadas.",
+        "No session cookies were received. Tap Diagnostics for details or use Advanced options."
+      ),
     };
   }
 
@@ -2398,12 +2656,54 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
   const jar = prevSession && mode === "verify" ? Object.assign({}, prevSession.cookiesByHost) : {};
   applyCollectedCookies(jar, site, result.cookies);
 
-  await syncSso(site, jar);
   const check = await validateSession(site.id, jar);
+  let ssoStatus = "skipped";
+  let appStatus = check.appStatus || "—";
+
+  if (check.ok) {
+    ssoStatus = await syncSso(site, jar);
+    if (appStatus === "pending") {
+      const appCheck = await probeUserHost(site.appHost, jar);
+      appStatus = appCheck.httpLabel;
+    }
+  }
+
+  await saveDiag({
+    at: now,
+    windowStatus: "done",
+    cookieNames,
+    finalHost,
+    authStatus: check.authStatus || "—",
+    appStatus,
+    sso: ssoStatus,
+    note: check.ok ? tr(lang, "Sesión verificada.", "Session verified.") : "",
+  });
 
   const accounts = await getAccountsIndex();
-  const now = new Date().toISOString();
   let targetId = existingAccountId;
+
+  // Si es una cuenta nueva y NO quedó autenticada, NO creamos una tarjeta duplicada.
+  if (!targetId && !check.ok) {
+    return {
+      ok: false,
+      error: tr(
+        lang,
+        "La sesión no quedó activa (" + check.authStatus + " · cookies: " + cookieNames.join(", ") + "). Inicia sesión antes de tocar Listo o abre Diagnóstico.",
+        "Session was not active (" + check.authStatus + " · cookies: " + cookieNames.join(", ") + "). Sign in before tapping Done or open Diagnostics."
+      ),
+    };
+  }
+
+  // Deduplicar si ya existe una cuenta con el mismo id remoto o nombre visible.
+  if (!targetId && check.ok) {
+    const dup = accounts.find(
+      (a) =>
+        normalizeSiteId(a.siteId) === site.id &&
+        ((check.remoteUserId && a.remoteUserId && a.remoteUserId === check.remoteUserId) ||
+          (check.displayName && a.displayName === check.displayName))
+    );
+    if (dup) targetId = dup.id;
+  }
 
   if (targetId) {
     const idx = accounts.findIndex((a) => a.id === targetId);
@@ -2413,13 +2713,15 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
       accounts[idx].lastErrorCode = check.errorCode;
       accounts[idx].lastValidatedAt = now;
       if (check.displayName) accounts[idx].displayName = check.displayName;
+      if (check.remoteUserId) accounts[idx].remoteUserId = check.remoteUserId;
     }
   } else {
     targetId = safeId("acc");
     accounts.push({
       id: targetId,
       siteId: site.id,
-      displayName: check.displayName || site.name,
+      remoteUserId: check.remoteUserId || null,
+      displayName: check.displayName || tr(lang, "Cuenta " + (accounts.length + 1), "Account " + (accounts.length + 1)),
       status: check.status,
       lastValidatedAt: now,
       lastErrorCode: check.errorCode,
@@ -2439,7 +2741,7 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
 
   return {
     ok: check.ok,
-    error: check.ok ? null : statusLabel(check.status, lang),
+    error: check.ok ? null : statusLabel(check.status, lang) + " (" + check.authStatus + ")",
   };
 }
 
@@ -2631,9 +2933,16 @@ export async function screenEvent(event, ctx) {
     runtime.seriesDetailKey = "";
   } else if (name === "open_chapter") {
     const parts = argValue.split("|");
-    state.selectedChapter = { id: Number(parts[0]) || 0, name: parts[1] || String(parts[0]) };
-    state.route = "reader";
-    runtime.chapterPagesKey = "";
+    const chapter = { id: Number(parts[0]) || 0, name: parts[1] || String(parts[0]) };
+    state.selectedChapter = chapter;
+    // No navegar a la vista intermedia ni descargar HTML del capítulo:
+    // abrir directamente el mensaje para lanzarlo en la ventana web.
+    const accounts = await getAccountsIndex();
+    const activeAccount = getActiveAccount(accounts, prefs, state.activeSiteId);
+    return {
+      state,
+      dialog: buildChapterOpenDialog(state.selectedSeries, chapter, activeAccount, lang),
+    };
   } else if (name === "reader_step") {
     const ch = state.selectedChapter;
     if (ch && runtime.chapters.length > 0) {
@@ -2648,7 +2957,12 @@ export async function screenEvent(event, ctx) {
   } else if (name === "open_chapter_browser") {
     const site = siteOf(state.activeSiteId);
     const s = state.selectedSeries;
-    const ch = state.selectedChapter;
+    let ch = state.selectedChapter;
+    if (argValue && argValue.includes("|")) {
+      const parts = argValue.split("|");
+      ch = { id: Number(parts[0]) || 0, name: parts[1] || String(parts[0]) };
+      state.selectedChapter = ch;
+    }
     if (s && ch && kino.visualBrowser && typeof kino.visualBrowser.open === "function") {
       try {
         const chUrl =
@@ -2803,6 +3117,9 @@ export async function screenEvent(event, ctx) {
   } else if (name === "toggle_advanced") {
     state.showAdvanced = !state.showAdvanced;
     return { state };
+  } else if (name === "open_diag") {
+    const diag = await getDiag();
+    return { state, dialog: buildDiagDialog(diag, lang) };
   } else if (name === "save_manual_cookie") {
     const rawCookie = String(inputs.manual_cookie || "").trim();
     const label = String(inputs.manual_label || "").trim().slice(0, 60);
@@ -2814,27 +3131,58 @@ export async function screenEvent(event, ctx) {
       const parsed = parseCookieHeaderString(rawCookie);
       applyCookiesToJar(jar, site.authHost, parsed);
       applyCookiesToJar(jar, site.appHost, parsed);
-      await syncSso(site, jar);
       const check = await validateSession(state.activeSiteId, jar);
-      const accounts = await getAccountsIndex();
-      const id = safeId("acc");
+      let ssoStatus = "skipped";
+      if (check.ok) ssoStatus = await syncSso(site, jar);
       const now = new Date().toISOString();
-      accounts.push({
-        id,
-        siteId: site.id,
-        displayName: label || check.displayName || site.name,
-        status: check.status,
-        lastValidatedAt: now,
-        lastErrorCode: check.errorCode,
+      await saveDiag({
+        at: now,
+        windowStatus: "manual",
+        cookieNames: parsed.map((c) => c.name),
+        finalHost: site.authHost,
+        authStatus: check.authStatus || "—",
+        appStatus: check.appStatus || "—",
+        sso: ssoStatus,
       });
-      await saveAccountsIndex(accounts);
-      await saveAccountSession(id, { cookiesByHost: jar, updatedAt: now });
-      prefs.activeAccountBySite[site.id] = id;
-      await savePrefs(prefs);
-      state.showAdvanced = false;
-      toast = check.ok
-        ? tr(lang, "Cuenta validada y guardada.", "Account validated and saved.")
-        : statusLabel(check.status, lang);
+      if (!check.ok) {
+        state.errorText = tr(
+          lang,
+          "Las cookies pegadas no iniciaron sesión (" + check.authStatus + "). Revisa que incluyan nuxt-session vigente.",
+          "Pasted cookies did not sign in (" + check.authStatus + "). Check that they include an active nuxt-session."
+        );
+      } else {
+        const accounts = await getAccountsIndex();
+        const dup = accounts.find(
+          (a) =>
+            normalizeSiteId(a.siteId) === site.id &&
+            ((check.remoteUserId && a.remoteUserId && a.remoteUserId === check.remoteUserId) ||
+              (check.displayName && a.displayName === check.displayName))
+        );
+        const id = dup ? dup.id : safeId("acc");
+        if (dup) {
+          dup.displayName = label || check.displayName || dup.displayName;
+          dup.remoteUserId = check.remoteUserId || dup.remoteUserId || null;
+          dup.status = check.status;
+          dup.lastValidatedAt = now;
+          dup.lastErrorCode = null;
+        } else {
+          accounts.push({
+            id,
+            siteId: site.id,
+            remoteUserId: check.remoteUserId || null,
+            displayName: label || check.displayName || tr(lang, "Cuenta " + (accounts.length + 1), "Account " + (accounts.length + 1)),
+            status: check.status,
+            lastValidatedAt: now,
+            lastErrorCode: check.errorCode,
+          });
+        }
+        await saveAccountsIndex(accounts);
+        await saveAccountSession(id, { cookiesByHost: jar, updatedAt: now });
+        prefs.activeAccountBySite[site.id] = id;
+        await savePrefs(prefs);
+        state.showAdvanced = false;
+        toast = tr(lang, "Cuenta validada y guardada.", "Account validated and saved.");
+      }
     }
     return { state, toast };
   }

@@ -451,7 +451,13 @@ export function SimulatorView({
                         <span className="text-xs font-medium text-slate-100">Capítulo {num}</span>
                         <button
                           type="button"
-                          onClick={() => setSelectedChapter(num)}
+                          onClick={() =>
+                            setBrowserModal({
+                              mode: 'reader',
+                              accountId: primaryAccount?.id ?? null,
+                              title: `${selectedSeries.title} · Capítulo ${num}`,
+                            })
+                          }
                           className="rounded-md bg-[#2563EB] px-3 py-1 text-xs font-medium text-white hover:bg-[#3B82F6]"
                         >
                           Leer

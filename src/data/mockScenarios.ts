@@ -376,7 +376,7 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
 export const SDK_VALIDATION_CHECKS = [
   {
     command: 'node sdk/validate.mjs .',
-    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.0, contrastes > 5:1, sin errores ni avisos críticos).',
+    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.1, contrastes > 5:1, sin errores ni avisos críticos).',
     result: 'Aprobado',
   },
   {
