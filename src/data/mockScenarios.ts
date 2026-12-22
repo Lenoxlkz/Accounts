@@ -376,7 +376,7 @@ export const CLASSIFIER_SCENARIOS: ClassifierScenario[] = [
 export const SDK_VALIDATION_CHECKS = [
   {
     command: 'node sdk/validate.mjs .',
-    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.1, contrastes > 5:1, sin errores ni avisos críticos).',
+    summary: 'Kino aceptaría este plugin (apiVersion 20, v0.3.2, contrastes > 5:1, sin errores ni avisos críticos).',
     result: 'Aprobado',
   },
   {
@@ -391,7 +391,7 @@ export const SDK_VALIDATION_CHECKS = [
   },
   {
     command: 'node --test ./kino-plugin/test/plugin.test.mjs',
-    summary: '5 de 5 pruebas en verde: visualBrowser seguro, OlympusScan unificado, paginación, 401/Cloudflare/502, en-US y TV.',
-    result: '5 / 5',
+    summary: '6 de 6 pruebas en verde: screenEvent(event) real, login {data:{name}}, SSO, Novelas/Leer, paginación y TV.',
+    result: '6 / 6',
   },
 ];

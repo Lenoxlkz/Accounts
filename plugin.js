@@ -1,4 +1,4 @@
-// Cuentas de Manga — Plugin de Kino v0.3.1 (QuickJS ES Module)
+// Cuentas de Manga — Plugin de Kino v0.3.2 (QuickJS ES Module)
 // Sin globals de Node ni navegador: usa únicamente kino.fetch, kino.sleep,
 // kino.storage, kino.cookies, kino.visualBrowser, kino.lang y kino.error.
 
@@ -584,13 +584,43 @@ function siteOf(siteId) {
 }
 
 function parseUserPayload(json) {
-  const user = json && (json.data || json.user || json);
-  const hasId = user && user.id !== null && user.id !== undefined && user.id !== "";
-  if (!user || user.guest === true || !hasId) return null;
+  if (!json || typeof json !== "object") return null;
+  const user =
+    json.data !== undefined && json.data !== null
+      ? json.data
+      : json.user !== undefined && json.user !== null
+        ? json.user
+        : json;
+  if (!user || typeof user !== "object" || Array.isArray(user)) return null;
+  if (user.guest === true || user.authenticated === false || user.is_guest === true) return null;
+
+  // OlympusScan (/_nuxt/juBAQsh-.js) valida la sesión con `!!json.data` y lee `json.data.name`,
+  // sin exigir necesariamente un campo `id`.
+  const nameVal = user.name || user.username || user.display_name || user.nick || user.nickname || "";
+  const hasId = user.id !== null && user.id !== undefined && user.id !== "";
+  const hasEmail = typeof user.email === "string" && user.email.includes("@");
+  if (!nameVal && !hasId && !hasEmail) return null;
+
+  const displayName = nameVal
+    ? String(nameVal).trim().slice(0, 60)
+    : hasEmail
+      ? String(user.email.split("@")[0]).trim().slice(0, 60)
+      : "Usuario " + String(user.id);
+
   return {
-    remoteUserId: String(user.id),
-    displayName: String(user.username || user.name || user.display_name || "Usuario " + user.id).slice(0, 60),
+    remoteUserId: hasId ? String(user.id) : null,
+    displayName: displayName || null,
   };
+}
+
+function safeShapeKeys(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return typeof json;
+  const top = Object.keys(json).slice(0, 6);
+  if (json.data && typeof json.data === "object" && !Array.isArray(json.data)) {
+    const inner = Object.keys(json.data).slice(0, 6).join(",");
+    return top.join(",") + " data[" + inner + "]";
+  }
+  return top.join(",");
 }
 
 function safeClearKinoCookies() {
@@ -687,7 +717,7 @@ async function probeUserHost(host, jar) {
         errorCode: "guest_session",
         displayName: null,
         remoteUserId: null,
-        httpLabel: "HTTP 200 (invitado)",
+        httpLabel: "HTTP 200 (invitado: " + safeShapeKeys(json).slice(0, 32) + ")",
       };
     }
     return {
@@ -2749,18 +2779,26 @@ async function connectViaVisualBrowser(siteId, existingAccountId, mode, lang) {
 // Eventos de pantalla (`screenEvent`)
 // ---------------------------------------------------------------------------
 export async function screenEvent(event, ctx) {
-  const lang = resolveLang(ctx);
+  // IMPORTANTE: Kino real llama `screenEvent(event)` con UN SOLO argumento:
+  // `{ name, arg?, value?, state, route, device, lang, ... }`.
+  const ev = event && typeof event === "object" ? event : {};
+  const mergedCtx = ctx && typeof ctx === "object" ? ctx : ev;
+  const lang = resolveLang(mergedCtx);
   const prefs = await getPrefs();
-  const state = normalizeState(ctx && ctx.state, prefs.activeSiteId);
-  const name = event && event.name ? String(event.name) : "open";
-  const argObj = parseArg(event && event.arg, event && event.args);
+  const rawState = ev.state !== undefined ? ev.state : ctx && ctx.state;
+  const state = normalizeState(rawState, prefs.activeSiteId);
+  const name = ev.name ? String(ev.name) : "open";
+  const argObj = parseArg(ev.arg, ev.args);
   const argValue =
-    event && event.value !== undefined
-      ? String(event.value)
+    ev.value !== undefined && typeof ev.value !== "object"
+      ? String(ev.value)
       : argObj.value !== undefined
         ? String(argObj.value)
         : "";
-  const inputs = (ctx && ctx.inputs) || (event && event.inputs) || {};
+  const inputs =
+    ev.inputs ||
+    (ctx && ctx.inputs) ||
+    (ev.value && typeof ev.value === "object" ? ev.value : {});
 
   let dialog = null;
   let sheet = null;
